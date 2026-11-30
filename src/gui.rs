@@ -99,6 +99,7 @@ fn turn_ssh_off(app: &App, runtime: &Handle, slot: &mut Option<SshService>) {
     app.set_ssh_on(false);
     app.set_ssh_status(SharedString::new());
     app.set_ssh_command(SharedString::new());
+    app.set_ssh_authorized_key(SharedString::new());
     app.set_ssh_fingerprint(SharedString::new());
     app.set_ssh_configured_key(SharedString::new());
 }
@@ -281,9 +282,15 @@ fn start_ssh(
     };
     match saved.and_then(|()| ssh::prepare(&key)) {
         Ok((allowed, host_key)) => {
+            let authorized_key = key
+                .split_ascii_whitespace()
+                .take(2)
+                .collect::<Vec<_>>()
+                .join(" ");
             let shown_key = from_package.then(|| store::fingerprint(&allowed));
             let started = connection.start_ssh(runtime, allowed, host_key);
             app.set_ssh_on(true);
+            app.set_ssh_authorized_key(authorized_key.into());
             app.set_ssh_fingerprint(started.host_fingerprint.as_str().into());
             app.set_ssh_configured_key(shown_key.unwrap_or_default().into());
             show_ssh(app, &started);
