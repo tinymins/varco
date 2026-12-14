@@ -1,19 +1,31 @@
 //! Client programs shipped in the server package, so someone who reaches the console
-//! can get a client even when the website is out of reach. Open to anyone who can
-//! reach the port: the login page lists them, and they hold nothing secret.
-use super::{ApiError, ApiResult, Console};
+//! can get a client even when the website is out of reach—either blank, or pre-bound
+//! to a Code for 1-click remote diagnostics.
+use super::{internal, ApiError, ApiResult, Console};
+use crate::core::ssh::store as ssh_store;
+use crate::credential::{Credential, Pin};
+use crate::embed::{self, Embedded, TicketId, SLOT_SIZE};
+use crate::proto::RejectReason;
+use crate::server::store::{unix_now, AdmitError, SETTING_PUBLIC_ADDR};
 use axum::body::Body;
 use axum::extract::{Path, State};
 use axum::http::header::{CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_TYPE};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
-use serde::Serialize;
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD as B64, Engine};
+use serde::{Deserialize, Serialize};
+use std::io::SeekFrom;
 use std::path::{Path as FilePath, PathBuf};
 use std::sync::Arc;
+use std::time::SystemTime;
+use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio_util::io::ReaderStream;
 
-const SITE: &str = "https://lab.vmins.com/varco/";
+const SITE: &str = match option_env!("VARCO_SITE_URL") {
+    Some(url) => url,
+    None => "https://lab.vmins.com/varco/",
+};
 
 /// The only names ever served, so a request can never name a path of its own.
 const CLIENTS: [(&str, &str, &str, &str, &str); 8] = [
@@ -51,6 +63,15 @@ const CLIENTS: [(&str, &str, &str, &str, &str); 8] = [
     ),
 ];
 
+#[derive(Clone)]
+pub(super) struct TemplateMeta {
+    mtime: Option<SystemTime>,
+    size: u64,
+    formal_signature: bool,
+    slot_offset: Option<usize>,
+    embedded: Option<Embedded>,
+}
+
 /// Beside the program when run from the unpacked package, and under `share` once
 /// installed as /usr/local/bin/varco.
 pub(super) fn default_dirs() -> Vec<PathBuf> {
@@ -66,12 +87,12 @@ pub(super) fn default_dirs() -> Vec<PathBuf> {
     ]
 }
 
-async fn find(dirs: &[PathBuf], file: &str) -> Option<(PathBuf, u64)> {
+async fn find(dirs: &[PathBuf], file: &str) -> Option<(PathBuf, std::fs::Metadata)> {
     for dir in dirs {
         let path = dir.join(file);
         if let Ok(metadata) = tokio::fs::metadata(&path).await {
             if metadata.is_file() {
-                return Some((path, metadata.len()));
+                return Some((path, metadata));
             }
         }
     }
@@ -98,14 +119,14 @@ pub struct Catalog {
 pub async fn catalog(State(console): State<Arc<Console>>) -> Json<Catalog> {
     let mut clients = Vec::new();
     for (file, os, platform, cpu, arch) in CLIENTS {
-        if let Some((_, size)) = find(&console.client_dirs, file).await {
+        if let Some((_, metadata)) = find(&console.client_dirs, file).await {
             clients.push(Client {
                 file,
                 os,
                 platform,
                 cpu,
                 arch,
-                size,
+                size: metadata.len(),
             });
         }
     }
@@ -126,20 +147,311 @@ pub async fn download(
         .iter()
         .find(|(name, ..)| *name == file)
         .ok_or_else(not_found)?;
-    let (path, size) = find(&console.client_dirs, name)
+    let (path, metadata) = find(&console.client_dirs, name)
         .await
         .ok_or_else(not_found)?;
     let opened = tokio::fs::File::open(path).await.map_err(|_| not_found())?;
-    Ok((
+    Ok(stream_response(
+        name,
+        metadata.len(),
+        Body::from_stream(ReaderStream::new(opened)),
+    ))
+}
+
+#[derive(Deserialize)]
+pub struct PrepareAssist {
+    code: String,
+}
+
+#[derive(Serialize)]
+pub struct PreparedAssist {
+    ticket: String,
+}
+
+fn map_ticket_admit_error(err: AdmitError) -> ApiError {
+    match err {
+        AdmitError::Reject(RejectReason::CodeUsed) => ApiError::new(
+            StatusCode::GONE,
+            "本次协助凭证已被使用，请联系工程师获取新的协助程序",
+        ),
+        AdmitError::Reject(RejectReason::CodeExpired) => ApiError::new(
+            StatusCode::GONE,
+            "本次协助凭证已过期，请联系工程师获取新的协助程序",
+        ),
+        AdmitError::Reject(_) => ApiError::new(StatusCode::FORBIDDEN, "本次协助凭证不可用"),
+        AdmitError::Db(detail) => internal(detail),
+    }
+}
+
+/// Validates a `varco://` Code belonging to this server and returns its reusable short
+/// ticket ID, so subsequent `<a href>` downloads stream natively without putting the
+/// raw `varco://` secret in any URL path or access log.
+pub async fn prepare_assist(
+    State(console): State<Arc<Console>>,
+    Json(body): Json<PrepareAssist>,
+) -> ApiResult<Json<PreparedAssist>> {
+    let cred = Credential::parse(&body.code)
+        .map_err(|_| ApiError::bad_request("协助凭证格式不正确，请检查链接是否完整"))?;
+    if cred.pin != console.pin {
+        return Err(ApiError::bad_request("此协助凭证不属于当前服务器"));
+    }
+    let default_addr = console
+        .store()
+        .setting(SETTING_PUBLIC_ADDR)?
+        .unwrap_or_default();
+    let server_override = (cred.server != default_addr).then_some(cred.server.as_str());
+    let ssh_pubkey = cred.ssh_pubkey_text();
+    let ticket = console
+        .store()
+        .ensure_assist_ticket(
+            &cred.secret,
+            ssh_pubkey.as_deref(),
+            server_override,
+            unix_now(),
+        )
+        .map_err(map_ticket_admit_error)?
+        .ok_or_else(|| {
+            ApiError::new(
+                StatusCode::NOT_FOUND,
+                "本次协助已结束或链接已失效，请联系工程师获取新的链接",
+            )
+        })?;
+    Ok(Json(PreparedAssist {
+        ticket: B64.encode(ticket),
+    }))
+}
+
+pub async fn download_assist(
+    State(console): State<Arc<Console>>,
+    Path((ticket_b64, file)): Path<(String, String)>,
+) -> ApiResult<Response> {
+    let not_found = || ApiError::new(StatusCode::NOT_FOUND, "没有这个文件");
+    let (name, ..) = CLIENTS
+        .iter()
+        .find(|(name, ..)| *name == file)
+        .ok_or_else(not_found)?;
+
+    let ticket_id: TicketId = B64
+        .decode(ticket_b64.trim())
+        .ok()
+        .and_then(|raw| raw.try_into().ok())
+        .ok_or_else(|| ApiError::bad_request("协助票据格式不正确"))?;
+
+    let record = console
+        .store()
+        .redeem_assist_ticket(&ticket_id, unix_now())
+        .map_err(map_ticket_admit_error)?
+        .ok_or_else(|| {
+            ApiError::new(
+                StatusCode::NOT_FOUND,
+                "本次协助已结束或链接已失效，请联系工程师获取新的链接",
+            )
+        })?;
+
+    let server = match record.server_override {
+        Some(addr) => addr,
+        None => console
+            .store()
+            .setting(SETTING_PUBLIC_ADDR)?
+            .ok_or_else(|| {
+                ApiError::new(
+                    StatusCode::CONFLICT,
+                    "服务还没有设置对外地址，请超管先完成服务设置",
+                )
+            })?,
+    };
+    let mut credential = Credential {
+        server: server.clone(),
+        pin: console.pin,
+        secret: record.secret,
+        ssh_pubkey: None,
+    };
+    if let Some(key_text) = &record.ssh_pubkey {
+        let key = ssh_store::parse_public_key(key_text).map_err(internal)?;
+        credential = credential.with_ssh_pubkey(key);
+    }
+
+    let (path, metadata) = find(&console.client_dirs, name)
+        .await
+        .ok_or_else(not_found)?;
+
+    if name.ends_with(".zip") {
+        return serve_assist_zip(&console, &path, name, &credential, &server, &ticket_id).await;
+    }
+
+    let meta = load_template_meta(&console, &path, &metadata).await?;
+    if !meta.formal_signature {
+        if let Some(offset) = meta.slot_offset {
+            let embedded = build_embedded_for_slot(meta.embedded.as_ref(), &credential);
+            let slot = embed::build_slot(&embedded).map_err(internal)?;
+            let head = tokio::fs::File::open(&path)
+                .await
+                .map_err(|_| not_found())?;
+            let mut tail = tokio::fs::File::open(&path)
+                .await
+                .map_err(|_| not_found())?;
+            tail.seek(SeekFrom::Start((offset + SLOT_SIZE) as u64))
+                .await
+                .map_err(internal)?;
+            let chained = head
+                .take(offset as u64)
+                .chain(std::io::Cursor::new(slot))
+                .chain(tail);
+            return Ok(stream_response(
+                &assist_static_name(name),
+                metadata.len(),
+                Body::from_stream(ReaderStream::new(chained)),
+            ));
+        }
+    }
+
+    // Formally signed binary (e.g. Windows EV Authenticode) or a slotless stub: keep
+    // the file bytes 100% untouched and deliver the ticket in the download filename.
+    let token = ticket_token_for(meta.embedded.as_ref(), &server, &console.pin, &ticket_id)?;
+    let download_name = signed_download_name(name, &token);
+    let opened = tokio::fs::File::open(&path)
+        .await
+        .map_err(|_| not_found())?;
+    Ok(stream_response(
+        &download_name,
+        metadata.len(),
+        Body::from_stream(ReaderStream::new(opened)),
+    ))
+}
+
+async fn serve_assist_zip(
+    console: &Console,
+    path: &FilePath,
+    name: &str,
+    credential: &Credential,
+    server: &str,
+    ticket_id: &TicketId,
+) -> ApiResult<Response> {
+    let _permit = console.zip_packs.acquire().await.map_err(internal)?;
+    let zip_bytes = tokio::fs::read(path)
+        .await
+        .map_err(|_| ApiError::new(StatusCode::NOT_FOUND, "没有这个文件"))?;
+    let credential = credential.clone();
+    let server = server.to_owned();
+    let pin = console.pin;
+    let ticket_id = *ticket_id;
+    let base_name = name.to_owned();
+
+    let (download_name, out_bytes) =
+        tokio::task::spawn_blocking(move || -> ApiResult<(String, Vec<u8>)> {
+            let info = embed::inspect_macos_zip(&zip_bytes).map_err(internal)?;
+            if info.formal_signature {
+                let token = ticket_token_for(info.embedded.as_ref(), &server, &pin, &ticket_id)?;
+                let stem = format!("varco-assist-{token}");
+                let out = embed::rename_macos_zip_bundle(&zip_bytes, &stem).map_err(internal)?;
+                Ok((format!("{stem}.zip"), out))
+            } else {
+                let embedded = build_embedded_for_slot(info.embedded.as_ref(), &credential);
+                let out = embed::patch_macos_zip(&zip_bytes, &embedded).map_err(internal)?;
+                Ok((assist_static_name(&base_name), out))
+            }
+        })
+        .await
+        .map_err(internal)??;
+
+    Ok(stream_response(
+        &download_name,
+        out_bytes.len() as u64,
+        Body::from(out_bytes),
+    ))
+}
+
+async fn load_template_meta(
+    console: &Console,
+    path: &FilePath,
+    metadata: &std::fs::Metadata,
+) -> ApiResult<TemplateMeta> {
+    let mtime = metadata.modified().ok();
+    let size = metadata.len();
+    {
+        let cache = console
+            .template_cache
+            .lock()
+            .expect("template cache poisoned");
+        if let Some(hit) = cache.get(path) {
+            if hit.mtime == mtime && hit.size == size {
+                return Ok(hit.clone());
+            }
+        }
+    }
+    let bytes = tokio::fs::read(path).await.map_err(internal)?;
+    let formal_signature = embed::has_formal_signature(&bytes);
+    let slot_offset = embed::find_slot(&bytes).ok();
+    let embedded = embed::inspect_binary_slot(&bytes).ok().flatten();
+    let meta = TemplateMeta {
+        mtime,
+        size,
+        formal_signature,
+        slot_offset,
+        embedded,
+    };
+    console
+        .template_cache
+        .lock()
+        .expect("template cache poisoned")
+        .insert(path.to_path_buf(), meta.clone());
+    Ok(meta)
+}
+
+fn build_embedded_for_slot(existing: Option<&Embedded>, credential: &Credential) -> Embedded {
+    Embedded {
+        code: Some(credential.encode()),
+        pinned_pin: existing.and_then(|e| e.pinned_pin.clone()),
+        pinned_server: existing.and_then(|e| e.pinned_server.clone()),
+        locked_host: existing.and_then(|e| e.locked_host.clone()),
+        ..Embedded::default()
+    }
+}
+
+fn ticket_token_for(
+    embedded: Option<&Embedded>,
+    server: &str,
+    pin: &Pin,
+    ticket_id: &TicketId,
+) -> ApiResult<String> {
+    let can_use_pinned_short = embedded
+        .and_then(|e| e.pinned().ok().flatten())
+        .is_some_and(|(pinned_srv, pinned_pin)| {
+            &pinned_pin == pin && pinned_srv.as_deref() == Some(server)
+        });
+    if can_use_pinned_short {
+        Ok(embed::encode_pinned_ticket(ticket_id))
+    } else {
+        embed::encode_full_ticket(ticket_id, server, pin).map_err(internal)
+    }
+}
+
+fn assist_static_name(name: &str) -> String {
+    match name.strip_prefix("varco-") {
+        Some(rest) => format!("varco-assist-{rest}"),
+        None => format!("varco-assist-{name}"),
+    }
+}
+
+fn signed_download_name(name: &str, token: &str) -> String {
+    if name.ends_with(".exe") {
+        format!("varco-assist-{token}.exe")
+    } else {
+        format!("varco-assist-{token}")
+    }
+}
+
+fn stream_response(filename: &str, size: u64, body: Body) -> Response {
+    (
         [
             (CONTENT_TYPE, "application/octet-stream".to_owned()),
             (CONTENT_LENGTH, size.to_string()),
             (
                 CONTENT_DISPOSITION,
-                format!("attachment; filename=\"{name}\""),
+                format!("attachment; filename=\"{filename}\""),
             ),
         ],
-        Body::from_stream(ReaderStream::new(opened)),
+        body,
     )
-        .into_response())
+        .into_response()
 }

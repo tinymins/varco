@@ -12,7 +12,8 @@ pub use accounts::{
     User, UserOverview,
 };
 pub use codes::{
-    AdmitError, AdmittedCode, CodeLimits, CodeRecord, CodeStatus, CodeUse, Reservation, UseDetails,
+    AdmitError, AdmittedCode, AssistTicketRecord, CodeLimits, CodeRecord, CodeStatus, CodeUse,
+    Reservation, UseDetails,
 };
 pub use records::{AuditEntry, Ban, BanTarget, ConnectionRecord, Kicked, NewConnection};
 
@@ -45,7 +46,19 @@ pub const SETTING_PUBLIC_IP: &str = "public_ip";
 pub const SETTING_RELAY_LISTEN: &str = "relay_listen";
 pub const SETTING_HISTORY_DAYS: &str = "history_days";
 
-const SCHEMA_VERSION: i64 = 2;
+const SCHEMA_VERSION: i64 = 3;
+const MIGRATE_V2_TO_V3: &str = "
+CREATE TABLE assist_tickets (
+    id TEXT PRIMARY KEY,
+    ticket_hash TEXT NOT NULL UNIQUE,
+    ticket BLOB NOT NULL,
+    code_id TEXT NOT NULL REFERENCES codes ON DELETE CASCADE,
+    ssh_pubkey TEXT NOT NULL DEFAULT '',
+    server_override TEXT NOT NULL DEFAULT '',
+    created_at INTEGER NOT NULL,
+    UNIQUE (code_id, ssh_pubkey, server_override)
+);
+";
 const SCHEMA: &str = "
 CREATE TABLE settings (
     key TEXT PRIMARY KEY,
@@ -116,6 +129,16 @@ CREATE TABLE code_uses (
     peer TEXT NOT NULL,
     at INTEGER NOT NULL,
     PRIMARY KEY (code_id, client)
+);
+CREATE TABLE assist_tickets (
+    id TEXT PRIMARY KEY,
+    ticket_hash TEXT NOT NULL UNIQUE,
+    ticket BLOB NOT NULL,
+    code_id TEXT NOT NULL REFERENCES codes ON DELETE CASCADE,
+    ssh_pubkey TEXT NOT NULL DEFAULT '',
+    server_override TEXT NOT NULL DEFAULT '',
+    created_at INTEGER NOT NULL,
+    UNIQUE (code_id, ssh_pubkey, server_override)
 );
 CREATE TABLE bans (
     id TEXT PRIMARY KEY,
@@ -317,6 +340,12 @@ impl Store {
                     "BEGIN; {SCHEMA} PRAGMA user_version = {SCHEMA_VERSION}; COMMIT;"
                 ))
                 .with_context(|| format!("creating tables in {}", path.display()))?;
+            }
+            2 => {
+                db.execute_batch(&format!(
+                    "BEGIN; {MIGRATE_V2_TO_V3} PRAGMA user_version = {SCHEMA_VERSION}; COMMIT;"
+                ))
+                .with_context(|| format!("upgrading tables in {}", path.display()))?;
             }
             SCHEMA_VERSION => {}
             other => anyhow::bail!(

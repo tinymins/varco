@@ -367,7 +367,7 @@ start_code "$JOINT"
 IP_J=$(wait_code_ip)
 if [ -n "$IP_J" ]; then ok "the Code alone joins and starts SSH, with no server restart"; else bad "the Code did not start SSH"; ex s1 "cat /tmp/joint.log"; fi
 [ -z "$(mesh_ip s1)" ] && ok "a key in the Code defaults to SSH-only" || bad "a NIC appeared"
-check  "and says who gets control" ex s1 "grep -q '远程控制' /tmp/joint.log"
+check  "and logs the diagnostic key" ex s1 "grep -q '一对一远程诊断' /tmp/joint.log"
 [ "$(sshc "$IP_J" 'echo from-code')" = "from-code" ] && ok "ssh works with the key in the Code" || bad "ssh failed with the key in the Code"
 refuse "ssh with another key is refused" ex a1 "ssh -i /tmp/other -o IdentitiesOnly=yes $SSH_OPTS root@$IP_J true"
 stop_code

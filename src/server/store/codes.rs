@@ -3,7 +3,9 @@ use super::{
     canonical, client_key, hex, random_id, ChangeError, Page, PageRequest, Store, WorkspaceId,
 };
 use crate::credential::{generate_secret, Secret};
+use crate::embed::TicketId;
 use crate::proto::RejectReason;
+use rand::RngCore;
 use rusqlite::{params, OptionalExtension};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -12,6 +14,26 @@ use std::sync::Arc;
 
 fn secret_key(secret: &Secret) -> String {
     hex(&Sha256::digest(secret))
+}
+
+fn ticket_key(ticket: &TicketId) -> String {
+    hex(&Sha256::digest(ticket))
+}
+
+fn generate_ticket() -> TicketId {
+    let mut ticket = [0u8; 16];
+    rand::rng().fill_bytes(&mut ticket);
+    ticket
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct AssistTicketRecord {
+    pub ticket: TicketId,
+    pub workspace_id: WorkspaceId,
+    pub code_id: String,
+    pub secret: Secret,
+    pub ssh_pubkey: Option<String>,
+    pub server_override: Option<String>,
 }
 
 /// Neither limit makes a permanent Code.
@@ -417,6 +439,157 @@ impl Store {
                 })?;
         Ok(count > 0)
     }
+
+    /// Creates or reuses the persistent short ticket bound to a Code (and optional SSH
+    /// public key / server address override). Lives until the Code itself is deleted.
+    pub fn ensure_assist_ticket(
+        &self,
+        secret: &Secret,
+        ssh_pubkey: Option<&str>,
+        server_override: Option<&str>,
+        now: u64,
+    ) -> Result<Option<TicketId>, AdmitError> {
+        let hash = secret_key(secret);
+        let key_col = ssh_pubkey.unwrap_or("").trim();
+        let addr_col = server_override.unwrap_or("").trim();
+        let guard = self.lock();
+        let row = guard
+            .db
+            .query_row(
+                "SELECT id, max_uses, expires_at FROM codes WHERE secret_hash = ?1",
+                [&hash],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        CodeLimits {
+                            max_uses: row.get(1)?,
+                            expires_at: row.get::<_, Option<i64>>(2)?.map(|at| at as u64),
+                        },
+                    ))
+                },
+            )
+            .optional()?;
+        let Some((code_id, limits)) = row else {
+            return Ok(None);
+        };
+        check_fresh_run_limits(&guard, &code_id, limits, now)?;
+
+        if let Some(existing) = guard
+            .db
+            .query_row(
+                "SELECT ticket FROM assist_tickets
+                 WHERE code_id = ?1 AND ssh_pubkey = ?2 AND server_override = ?3",
+                params![code_id, key_col, addr_col],
+                |row| row.get::<_, TicketId>(0),
+            )
+            .optional()?
+        {
+            return Ok(Some(existing));
+        }
+        let id = random_id();
+        let ticket = generate_ticket();
+        guard.db.execute(
+            "INSERT INTO assist_tickets
+             (id, ticket_hash, ticket, code_id, ssh_pubkey, server_override, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                id,
+                ticket_key(&ticket),
+                ticket,
+                code_id,
+                key_col,
+                addr_col,
+                now as i64
+            ],
+        )?;
+        Ok(Some(ticket))
+    }
+
+    pub fn find_assist_ticket(
+        &self,
+        ticket: &TicketId,
+    ) -> rusqlite::Result<Option<AssistTicketRecord>> {
+        let guard = self.lock();
+        lookup_assist_ticket(&guard.db, ticket).map(|opt| opt.map(|(rec, _)| rec))
+    }
+
+    /// Redeems a short ticket over the relay port without consuming a Code use yet;
+    /// the subsequent `Hello` + first frame still holds and commits the reservation.
+    pub fn redeem_assist_ticket(
+        &self,
+        ticket: &TicketId,
+        now: u64,
+    ) -> Result<Option<AssistTicketRecord>, AdmitError> {
+        let guard = self.lock();
+        let Some((record, limits)) = lookup_assist_ticket(&guard.db, ticket)? else {
+            return Ok(None);
+        };
+        check_fresh_run_limits(&guard, &record.code_id, limits, now)?;
+        Ok(Some(record))
+    }
+}
+
+fn lookup_assist_ticket(
+    db: &rusqlite::Connection,
+    ticket: &TicketId,
+) -> rusqlite::Result<Option<(AssistTicketRecord, CodeLimits)>> {
+    let hash = ticket_key(ticket);
+    db.query_row(
+        "SELECT a.ticket, c.workspace_id, c.id, c.secret, a.ssh_pubkey, a.server_override,
+                c.max_uses, c.expires_at
+         FROM assist_tickets a
+         JOIN codes c ON c.id = a.code_id
+         WHERE a.ticket_hash = ?1",
+        [&hash],
+        |row| {
+            let ssh_raw: String = row.get(4)?;
+            let addr_raw: String = row.get(5)?;
+            let record = AssistTicketRecord {
+                ticket: row.get(0)?,
+                workspace_id: row.get(1)?,
+                code_id: row.get(2)?,
+                secret: row.get(3)?,
+                ssh_pubkey: (!ssh_raw.is_empty()).then_some(ssh_raw),
+                server_override: (!addr_raw.is_empty()).then_some(addr_raw),
+            };
+            let limits = CodeLimits {
+                max_uses: row.get(6)?,
+                expires_at: row.get::<_, Option<i64>>(7)?.map(|at| at as u64),
+            };
+            Ok((record, limits))
+        },
+    )
+    .optional()
+}
+
+fn check_fresh_run_limits(
+    inner: &super::Inner,
+    code_id: &str,
+    limits: CodeLimits,
+    now: u64,
+) -> Result<(), AdmitError> {
+    if limits.is_permanent() {
+        return Ok(());
+    }
+    if limits.expires_at.is_some_and(|at| now >= at) {
+        return Err(AdmitError::Reject(RejectReason::CodeExpired));
+    }
+    if let Some(max) = limits.max_uses {
+        let used: i64 = inner.db.query_row(
+            "SELECT COUNT(*) FROM code_uses WHERE code_id = ?1",
+            [code_id],
+            |row| row.get(0),
+        )?;
+        let held = inner
+            .pending
+            .keys()
+            .filter(|(code, _)| code == code_id)
+            .count() as i64;
+        if used + held >= i64::from(max) {
+            return Err(AdmitError::Reject(RejectReason::CodeUsed));
+        }
+    }
+    Ok(())
 }
 
 struct CodeRow {

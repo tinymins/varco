@@ -833,3 +833,68 @@ fn durations_parse() {
         assert_eq!(parse_duration(bad), None, "{bad}");
     }
 }
+
+#[test]
+fn assist_tickets_are_reusable_until_their_code_is_revoked() {
+    let store = store("assist_tickets");
+    let ws = workspace(&store, "a");
+    let (record, secret) = store
+        .create_code(ws, CodeLimits::default(), "long-lived assist", NOW)
+        .unwrap();
+    let key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl";
+
+    let t1 = store
+        .ensure_assist_ticket(&secret, Some(key), None, NOW)
+        .unwrap()
+        .unwrap();
+    let t2 = store
+        .ensure_assist_ticket(&secret, Some(key), None, NOW + 86400 * 365)
+        .unwrap()
+        .unwrap();
+    assert_eq!(t1, t2, "same Code and key keep the same short ticket");
+
+    // Works far in the future as long as the Code is not revoked.
+    let redeemed = store
+        .redeem_assist_ticket(&t1, NOW + 86400 * 365 * 10)
+        .unwrap()
+        .unwrap();
+    assert_eq!(redeemed.secret, secret);
+    assert_eq!(redeemed.ssh_pubkey.as_deref(), Some(key));
+
+    // Revoking (deleting) the Code immediately revokes the ticket too.
+    store.delete_code(ws, &record.id).unwrap();
+    assert!(store.redeem_assist_ticket(&t1, NOW + 1).unwrap().is_none());
+}
+
+#[test]
+fn v2_database_upgrades_to_v3_cleanly() {
+    let path = db_path("upgrade_v2");
+    {
+        let db = Connection::open(&path).unwrap();
+        // Build a v2 schema (everything except assist_tickets).
+        let v2_schema: String = SCHEMA
+            .split("CREATE TABLE assist_tickets")
+            .enumerate()
+            .map(|(i, part)| {
+                if i == 0 {
+                    part.to_owned()
+                } else {
+                    part.split_once(");").unwrap().1.to_owned()
+                }
+            })
+            .collect();
+        db.execute_batch(&format!(
+            "BEGIN; {v2_schema} PRAGMA user_version = 2; COMMIT;"
+        ))
+        .unwrap();
+    }
+    let reopened = Store::open(&path).unwrap();
+    let ws = workspace(&reopened, "migrated");
+    let (_, secret) = reopened
+        .create_code(ws, CodeLimits::default(), "", NOW)
+        .unwrap();
+    assert!(reopened
+        .ensure_assist_ticket(&secret, None, None, NOW)
+        .unwrap()
+        .is_some());
+}

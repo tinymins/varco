@@ -4,12 +4,15 @@ pub mod hub;
 pub mod store;
 
 use crate::core::device;
-use crate::credential::decode_secret;
+use crate::credential::{decode_secret, encode_secret};
+use crate::embed::TicketId;
 use crate::proto::{
-    read_frame, write_frame, Frame, Hello, RejectReason, Welcome, MAX_CLIENT_FRAME, MTU, VERSION,
+    read_frame, write_frame, Frame, Hello, RedeemTicket, RejectReason, TicketRedeemed, Welcome,
+    MAX_CLIENT_FRAME, MTU, VERSION,
 };
 use crate::tls;
 use anyhow::{Context, Result};
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD as B64, Engine};
 use hub::{Details, Forward, Hub, Network, Session, Traffic};
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
@@ -187,8 +190,9 @@ pub async fn serve(
                     .await;
             drop(permit);
             match admitted {
-                Ok(Ok(Some(joined))) => run_session(hub, joined).await,
-                Ok(Ok(None)) => info!(%peer, "connection rejected"),
+                Ok(Ok(AdmitOutcome::Joined(joined))) => run_session(hub, *joined).await,
+                Ok(Ok(AdmitOutcome::TicketRedeemed)) => debug!(%peer, "assist ticket redeemed"),
+                Ok(Ok(AdmitOutcome::Rejected)) => info!(%peer, "connection rejected"),
                 Ok(Err(error)) => debug!(%peer, %error, "handshake failed"),
                 Err(_) => debug!(%peer, "handshake timed out"),
             }
@@ -308,22 +312,80 @@ fn join_member(hub: &Hub, hello: &Hello, peer: IpAddr) -> Result<(Session, Autho
     Ok((session, authorized))
 }
 
+enum AdmitOutcome<S> {
+    Joined(Box<Joined<S>>),
+    TicketRedeemed,
+    Rejected,
+}
+
+fn resolve_ticket(hub: &Hub, req: &RedeemTicket, peer: IpAddr) -> Result<TicketRedeemed, Refusal> {
+    if req.version != VERSION {
+        return Err(RejectReason::UnsupportedVersion.into());
+    }
+    let ticket: TicketId = B64
+        .decode(req.ticket.trim())
+        .ok()
+        .and_then(|raw| raw.try_into().ok())
+        .ok_or(RejectReason::InvalidCredential)?;
+    let store = hub.store().ok_or(RejectReason::InvalidCredential)?;
+    let now = unix_now();
+    let record = match store.redeem_assist_ticket(&ticket, now) {
+        Ok(Some(record)) => record,
+        Ok(None) => return Err(RejectReason::InvalidCredential.into()),
+        Err(AdmitError::Reject(reason)) => {
+            let blocked = match store.find_assist_ticket(&ticket)? {
+                Some(rec) => store.blocked(rec.workspace_id, "", None, peer, now)?,
+                None => false,
+            };
+            return Err(if blocked {
+                RejectReason::Removed
+            } else {
+                reason
+            }
+            .into());
+        }
+        Err(AdmitError::Db(detail)) => return Err(detail.into()),
+    };
+    if store.blocked(record.workspace_id, "", None, peer, now)? {
+        return Err(RejectReason::Removed.into());
+    }
+    Ok(TicketRedeemed {
+        secret: encode_secret(&record.secret),
+        ssh_pubkey: record.ssh_pubkey,
+    })
+}
+
 async fn admit(
     hub: &Hub,
     acceptor: &TlsAcceptor,
     stream: TcpStream,
     peer: IpAddr,
-) -> Result<Option<Joined<TlsStream>>> {
+) -> Result<AdmitOutcome<TlsStream>> {
     let tls_stream = acceptor.accept(stream).await?;
     let (mut reader, mut writer) = split(tls_stream);
-    let Frame::Hello(hello) = read_frame(&mut reader, MAX_CLIENT_FRAME).await? else {
-        anyhow::bail!("expected Hello");
+    let hello = match read_frame(&mut reader, MAX_CLIENT_FRAME).await? {
+        Frame::Hello(hello) => hello,
+        Frame::RedeemTicket(req) => match resolve_ticket(hub, &req, peer) {
+            Ok(redeemed) => {
+                write_frame(&mut writer, &Frame::TicketRedeemed(redeemed)).await?;
+                return Ok(AdmitOutcome::TicketRedeemed);
+            }
+            Err(Refusal::Reject(reason)) => {
+                write_frame(&mut writer, &Frame::Reject(reason)).await?;
+                return Ok(AdmitOutcome::Rejected);
+            }
+            Err(Refusal::Internal(detail)) => {
+                error!(%detail, "cannot read the database, closing connection");
+                anyhow::bail!("database error");
+            }
+        },
+        _ => anyhow::bail!("expected Hello or RedeemTicket"),
     };
     let (session, authorized) = match join_member(hub, &hello, peer) {
         Ok(joined) => joined,
         Err(Refusal::Reject(reason)) => {
             write_frame(&mut writer, &Frame::Reject(reason)).await?;
-            return Ok(None);
+            return Ok(AdmitOutcome::Rejected);
         }
         Err(Refusal::Internal(detail)) => {
             error!(%detail, "cannot read the database, closing connection");
@@ -340,7 +402,7 @@ async fn admit(
         hub.leave(&session, Instant::now());
         return Err(error.into());
     }
-    Ok(Some(Joined {
+    Ok(AdmitOutcome::Joined(Box::new(Joined {
         session,
         reader,
         writer,
@@ -349,7 +411,7 @@ async fn admit(
         device: hello.device_id.filter(|id| device::is_valid(id)),
         client_id: hello.client_id,
         code_id: authorized.code_id,
-    }))
+    })))
 }
 
 /// A client sends its first frame once its NIC is up. Until then a Code it brought

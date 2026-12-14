@@ -6,10 +6,11 @@ use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 use tokio::runtime::Handle;
 use varco::core::backend::{self, Connection};
-use varco::core::engine::{Phase, Status};
+use varco::core::engine::{self, Phase, Status};
+use varco::core::error::FailReason;
 use varco::core::ssh::{self, store, SshService, SshState};
-use varco::credential::compose;
-use varco::launch::Launch;
+use varco::credential::{compose, Credential};
+use varco::launch::{Launch, ResolvedTicket, Target};
 
 slint::include_modules!();
 
@@ -80,7 +81,6 @@ fn show_ssh(app: &App, service: &SshService) {
         } => {
             app.set_ssh_status(format!("● 已开启 · {connections} 个连接").into());
             app.set_ssh_status_color(GREEN);
-            app.set_ssh_admin(ssh::shell_is_admin(&user));
             let command = format!("ssh -p {} {user}@{ip}", ssh::PORT);
             app.set_ssh_command(command.into());
         }
@@ -101,7 +101,6 @@ fn turn_ssh_off(app: &App, runtime: &Handle, slot: &mut Option<SshService>) {
     app.set_ssh_command(SharedString::new());
     app.set_ssh_authorized_key(SharedString::new());
     app.set_ssh_fingerprint(SharedString::new());
-    app.set_ssh_configured_key(SharedString::new());
 }
 
 struct Session {
@@ -113,7 +112,105 @@ struct Session {
     last_tick: Instant,
 }
 
-fn show_status(app: &App, status: &Status) {
+#[derive(Clone)]
+enum PendingRetry {
+    Code(String),
+    Ticket(ResolvedTicket),
+}
+
+fn describe_assist_failure(reason: &FailReason) -> (&'static str, &'static str, bool) {
+    match reason {
+        FailReason::CodeUsed
+        | FailReason::CodeExpired
+        | FailReason::CredentialRejected
+        | FailReason::Removed => (
+            "本次协助已结束或链接已失效",
+            "如需继续排查问题，请联系工程师获取新的协助程序。",
+            false,
+        ),
+        FailReason::ServerUnreachable(_) | FailReason::Protocol(_) => (
+            "暂时无法连接技术支持服务",
+            "请检查当前网络连接，或联系工程师确认防火墙设置。",
+            true,
+        ),
+        FailReason::NoPrivilege => (
+            "需要系统授权才能启动诊断",
+            "请点击重新连接，并在系统授权弹窗中允许运行。",
+            true,
+        ),
+        FailReason::VersionMismatch => (
+            "协助程序版本需要更新",
+            "请联系工程师获取最新版本的协助程序。",
+            false,
+        ),
+        FailReason::PinMismatch => (
+            "当前网络环境存在连接拦截",
+            "为保障连接安全已中止，请尝试切换网络后再试。",
+            true,
+        ),
+        FailReason::NetworkFull => ("当前诊断通道繁忙", "请稍后重试，或联系工程师处理。", true),
+        FailReason::BadCredential | FailReason::DeviceFailed(_) => (
+            "未能启动诊断通道",
+            "请稍后重试，或联系工程师获取新的协助程序。",
+            true,
+        ),
+    }
+}
+
+fn set_assist_failure(app: &App, title: &str, detail: &str, can_retry: bool) {
+    app.set_assist_error_title(title.into());
+    app.set_assist_error_detail(detail.into());
+    app.set_assist_can_retry(can_retry);
+}
+
+fn update_assist_status(app: &App, status: &Status, ssh_service: Option<&SshService>) {
+    match &status.phase {
+        Phase::Reconnecting { .. } => {
+            app.set_status_color(AMBER);
+            app.set_assist_heading("网络波动，正在自动重连…".into());
+            app.set_assist_detail("连接暂时中断，正在为您自动恢复诊断通道，请稍候…".into());
+            app.set_assist_hint("恢复过程中无需关闭或重启程序。".into());
+            app.set_assist_conn_state("正在自动重连…".into());
+        }
+        Phase::Connected => {
+            let ssh_state = ssh_service.map(|s| s.state.borrow().clone());
+            match ssh_state {
+                Some(SshState::Error(msg)) => {
+                    app.set_status_color(RED);
+                    app.set_assist_heading("诊断服务启动异常".into());
+                    app.set_assist_detail(
+                        format!("网络已接通，但本地诊断服务未能启动（{msg}）。").into(),
+                    );
+                    app.set_assist_hint("请结束协助后重新打开程序再试。".into());
+                }
+                Some(SshState::Listening { connections, .. }) if connections > 0 => {
+                    app.set_status_color(GREEN);
+                    app.set_assist_heading("问题调试中".into());
+                    app.set_assist_detail("一对一工程师正在帮您分析问题，请稍候…".into());
+                    app.set_assist_hint(
+                        "排查过程中请保持网络畅通，问题解决后可随时点击下方按钮结束。".into(),
+                    );
+                }
+                _ => {
+                    app.set_status_color(GREEN);
+                    app.set_assist_heading("诊断通道已就绪".into());
+                    app.set_assist_detail("已接通技术支持通道，工程师即将为您排查问题。".into());
+                    app.set_assist_hint(
+                        "请保持程序开启；点击右上角关闭会最小化到托盘，不会中断连接。".into(),
+                    );
+                }
+            }
+            let conn_state = match status.rtt_ms {
+                Some(ms) => format!("正常（{ms} ms）"),
+                None => "正常".to_owned(),
+            };
+            app.set_assist_conn_state(conn_state.into());
+        }
+        _ => {}
+    }
+}
+
+fn show_status(app: &App, status: &Status, ssh_service: Option<&SshService>) {
     match &status.phase {
         Phase::Connected => {
             app.set_status_text("已连接".into());
@@ -150,9 +247,12 @@ fn show_status(app: &App, status: &Status) {
         Some(ms) => format!("{ms} ms").into(),
         None => "—".into(),
     });
+    if app.get_assist_mode() {
+        update_assist_status(app, status, ssh_service);
+    }
 }
 
-fn tick(app: &App, slot: &mut Option<Session>) {
+fn tick(app: &App, slot: &mut Option<Session>, ssh_service: Option<&SshService>) {
     let Some(session) = slot.as_mut() else {
         return;
     };
@@ -174,10 +274,15 @@ fn tick(app: &App, slot: &mut Option<Session>) {
         Phase::Connected | Phase::Reconnecting { .. } => {
             app.set_busy(false);
             app.set_joined(true);
-            show_status(app, &status);
+            show_status(app, &status, ssh_service);
         }
         Phase::Failed(reason) => {
-            app.set_error_text(reason.to_string().into());
+            if app.get_assist_mode() {
+                let (title, detail, can_retry) = describe_assist_failure(reason);
+                set_assist_failure(app, title, detail, can_retry);
+            } else {
+                app.set_error_text(reason.to_string().into());
+            }
             app.set_busy(false);
             app.set_joined(false);
             *slot = None;
@@ -190,21 +295,11 @@ fn tick(app: &App, slot: &mut Option<Session>) {
     }
 }
 
-/// A Code that also hands over control looks like any other, so the window says
-/// so before it is confirmed.
 fn show_code_effect(app: &App, settings: &Launch, ticked_for_key: &Cell<bool>, code: &str) {
-    let credential = settings.credential(code).ok();
-    let key = credential
-        .as_ref()
-        .and_then(|credential| settings.granted_key(credential))
-        .and_then(|key| store::parse_public_key(&key).ok());
-    app.set_code_grant(match &key {
-        Some(key) => store::fingerprint(key).into(),
-        None => SharedString::new(),
-    });
     if settings.ssh_only_explicit {
         return;
     }
+    let credential = settings.credential(code).ok();
     let wanted = credential
         .as_ref()
         .is_some_and(|credential| settings.ssh_only_for(credential));
@@ -287,12 +382,10 @@ fn start_ssh(
                 .take(2)
                 .collect::<Vec<_>>()
                 .join(" ");
-            let shown_key = from_package.then(|| store::fingerprint(&allowed));
             let started = connection.start_ssh(runtime, allowed, host_key);
             app.set_ssh_on(true);
             app.set_ssh_authorized_key(authorized_key.into());
             app.set_ssh_fingerprint(started.host_fingerprint.as_str().into());
-            app.set_ssh_configured_key(shown_key.unwrap_or_default().into());
             show_ssh(app, &started);
             Some(started)
         }
@@ -302,6 +395,67 @@ fn start_ssh(
             None
         }
     }
+}
+
+fn begin_credential_session(
+    app: &App,
+    runtime: &Handle,
+    settings: &Launch,
+    session_slot: &Rc<RefCell<Option<Session>>>,
+    service_slot: &Rc<RefCell<Option<SshService>>>,
+    credential: Credential,
+    use_checkbox_ssh_only: bool,
+) {
+    let mut slot = session_slot.borrow_mut();
+    if slot.is_some() {
+        return;
+    }
+    let package_key = settings.granted_key(&credential);
+    let ssh_only = if use_checkbox_ssh_only {
+        app.get_ssh_only()
+    } else {
+        let computed = settings.ssh_only_for(&credential);
+        app.set_ssh_only(computed);
+        computed
+    };
+    app.set_assist_mode(package_key.is_some());
+    app.set_error_text(SharedString::new());
+    app.set_busy(true);
+    let connection = backend::start(runtime, credential, ssh_only);
+    if let Some(key) = &package_key {
+        show_key_validity(app, key);
+        app.set_ssh_pubkey(key.as_str().into());
+        *service_slot.borrow_mut() = start_ssh(app, runtime, &connection, Some(key));
+    }
+    *slot = Some(Session {
+        connection,
+        package_key,
+        last_tx: 0,
+        last_rx: 0,
+        last_tick: Instant::now(),
+    });
+}
+
+fn begin_ticket_session(
+    app: &App,
+    runtime: &Handle,
+    attempt_gen: &Rc<Cell<u64>>,
+    ticket_tx: &std::sync::mpsc::Sender<(u64, Result<Credential, FailReason>)>,
+    ticket: ResolvedTicket,
+) {
+    let gen = attempt_gen.get().wrapping_add(1);
+    attempt_gen.set(gen);
+    app.set_assist_mode(true);
+    app.set_error_text(SharedString::new());
+    app.set_busy(true);
+
+    let weak = app.as_weak();
+    let tx = ticket_tx.clone();
+    runtime.spawn(async move {
+        let outcome = engine::redeem_ticket(&ticket.server, ticket.pin, &ticket.ticket).await;
+        let _ = tx.send((gen, outcome));
+        let _ = weak.upgrade_in_event_loop(|app| app.invoke_ticket_resolved());
+    });
 }
 
 /// Windows can discard what a window showed, for example around a locked session,
@@ -363,11 +517,51 @@ pub fn run(runtime: Handle, launch: &Launch) -> Result<(), slint::PlatformError>
     }
     let session: Rc<RefCell<Option<Session>>> = Rc::default();
     let ssh_service: Rc<RefCell<Option<SshService>>> = Rc::default();
+    let last_retry: Rc<RefCell<Option<PendingRetry>>> = Rc::default();
+    let attempt_gen: Rc<Cell<u64>> = Rc::new(Cell::new(0));
+    let (ticket_tx, ticket_rx) =
+        std::sync::mpsc::channel::<(u64, Result<Credential, FailReason>)>();
     let settings = Rc::new(Launch {
         problem: None,
         ..launch.clone()
     });
     let ticked_for_key = Rc::new(Cell::new(false));
+
+    let weak = app.as_weak();
+    let resolved_session = session.clone();
+    let resolved_service = ssh_service.clone();
+    let resolved_runtime = runtime.clone();
+    let resolved_settings = settings.clone();
+    let resolved_gen = attempt_gen.clone();
+    app.on_ticket_resolved(move || {
+        let Some(app) = weak.upgrade() else {
+            return;
+        };
+        while let Ok((gen, outcome)) = ticket_rx.try_recv() {
+            if resolved_gen.get() != gen {
+                continue;
+            }
+            match outcome {
+                Ok(credential) => {
+                    begin_credential_session(
+                        &app,
+                        &resolved_runtime,
+                        &resolved_settings,
+                        &resolved_session,
+                        &resolved_service,
+                        credential,
+                        false,
+                    );
+                }
+                Err(reason) => {
+                    let (title, detail, can_retry) = describe_assist_failure(&reason);
+                    set_assist_failure(&app, title, detail, can_retry);
+                    app.set_busy(false);
+                    app.set_joined(false);
+                }
+            }
+        }
+    });
 
     let weak = app.as_weak();
     let edit_settings = settings.clone();
@@ -408,39 +602,45 @@ pub fn run(runtime: Handle, launch: &Launch) -> Result<(), slint::PlatformError>
     let confirm_service = ssh_service.clone();
     let confirm_runtime = runtime.clone();
     let confirm_settings = settings.clone();
+    let confirm_retry = last_retry.clone();
+    let confirm_gen = attempt_gen.clone();
+    let confirm_tx = ticket_tx.clone();
     app.on_confirm(move |code| {
         let Some(app) = weak.upgrade() else {
             return;
         };
-        let mut slot = confirm_session.borrow_mut();
-        if slot.is_some() {
+        if confirm_session.borrow().is_some() {
             return;
         }
         app.set_error_text(SharedString::new());
-        let credential = match confirm_settings.credential(&code) {
-            Ok(credential) => credential,
-            Err(message) => {
-                app.set_error_text(message.into());
-                return;
+        let code_str = code.to_string();
+        match confirm_settings.target(&code_str) {
+            Ok(Target::Direct(credential)) => {
+                *confirm_retry.borrow_mut() = Some(PendingRetry::Code(code_str));
+                let gen = confirm_gen.get().wrapping_add(1);
+                confirm_gen.set(gen);
+                begin_credential_session(
+                    &app,
+                    &confirm_runtime,
+                    &confirm_settings,
+                    &confirm_session,
+                    &confirm_service,
+                    credential,
+                    true,
+                );
             }
-        };
-        let package_key = confirm_settings.granted_key(&credential);
-        app.set_busy(true);
-        let connection = backend::start(&confirm_runtime, credential, app.get_ssh_only());
-        // Also on a retry: the server stops with every connection that fails.
-        if let Some(key) = &package_key {
-            show_key_validity(&app, key);
-            app.set_ssh_pubkey(key.as_str().into());
-            *confirm_service.borrow_mut() =
-                start_ssh(&app, &confirm_runtime, &connection, Some(key));
+            Ok(Target::Ticket(ticket)) => {
+                *confirm_retry.borrow_mut() = Some(PendingRetry::Ticket(ticket.clone()));
+                begin_ticket_session(&app, &confirm_runtime, &confirm_gen, &confirm_tx, ticket);
+            }
+            Err(message) => {
+                if app.get_assist_mode() {
+                    set_assist_failure(&app, "未能启动诊断通道", &message, false);
+                } else {
+                    app.set_error_text(message.into());
+                }
+            }
         }
-        *slot = Some(Session {
-            connection,
-            package_key,
-            last_tx: 0,
-            last_rx: 0,
-            last_tick: Instant::now(),
-        });
     });
 
     let disconnect_session = session.clone();
@@ -448,6 +648,71 @@ pub fn run(runtime: Handle, launch: &Launch) -> Result<(), slint::PlatformError>
         if let Some(active) = disconnect_session.borrow().as_ref() {
             let _ = active.connection.stop.send(true);
         }
+    });
+
+    let weak = app.as_weak();
+    let cancel_session = session.clone();
+    let cancel_service = ssh_service.clone();
+    let cancel_runtime = runtime.clone();
+    let cancel_gen = attempt_gen.clone();
+    app.on_cancel_assist(move || {
+        let Some(app) = weak.upgrade() else {
+            return;
+        };
+        cancel_gen.set(cancel_gen.get().wrapping_add(1));
+        turn_ssh_off(&app, &cancel_runtime, &mut cancel_service.borrow_mut());
+        if let Some(active) = cancel_session.borrow_mut().take() {
+            let _ = active.connection.stop.send(true);
+        }
+        app.set_busy(false);
+        app.set_joined(false);
+        set_assist_failure(
+            &app,
+            "连接已取消",
+            "如需继续排查问题，可点击下方按钮重新连接。",
+            true,
+        );
+    });
+
+    let weak = app.as_weak();
+    let retry_session = session.clone();
+    let retry_runtime = runtime.clone();
+    let retry_target = last_retry.clone();
+    let retry_gen = attempt_gen.clone();
+    let retry_tx = ticket_tx.clone();
+    app.on_retry_assist(move || {
+        let Some(app) = weak.upgrade() else {
+            return;
+        };
+        if retry_session.borrow().is_some() {
+            return;
+        }
+        let target = retry_target.borrow().clone();
+        match target {
+            Some(PendingRetry::Code(code)) => app.invoke_confirm(code.into()),
+            Some(PendingRetry::Ticket(ticket)) => {
+                begin_ticket_session(&app, &retry_runtime, &retry_gen, &retry_tx, ticket);
+            }
+            None => {}
+        }
+    });
+
+    let finish_gen = attempt_gen.clone();
+    app.on_finish_assist(move || {
+        finish_gen.set(finish_gen.get().wrapping_add(1));
+        let _ = slint::quit_event_loop();
+    });
+
+    let weak = app.as_weak();
+    let manual_gen = attempt_gen.clone();
+    app.on_switch_to_manual(move || {
+        let Some(app) = weak.upgrade() else {
+            return;
+        };
+        manual_gen.set(manual_gen.get().wrapping_add(1));
+        app.set_assist_mode(false);
+        app.set_busy(false);
+        app.set_error_text(SharedString::new());
     });
 
     // The key is remembered; whether the server was on deliberately is not.
@@ -463,9 +728,6 @@ pub fn run(runtime: Handle, launch: &Launch) -> Result<(), slint::PlatformError>
         app.set_ssh_pubkey(key.as_str().into());
     }
     app.set_ssh_only(settings.ssh_only);
-    // What SSH runs as unless elevation is refused; once it listens, the
-    // account it actually runs as decides.
-    app.set_ssh_admin(true);
 
     let weak = app.as_weak();
     app.on_ssh_pubkey_edited(move |text| {
@@ -507,7 +769,10 @@ pub fn run(runtime: Handle, launch: &Launch) -> Result<(), slint::PlatformError>
     let timer = Timer::default();
     timer.start(TimerMode::Repeated, REFRESH, move || {
         if let Some(app) = weak.upgrade() {
-            tick(&app, &mut tick_session.borrow_mut());
+            {
+                let service = tick_service.borrow();
+                tick(&app, &mut tick_session.borrow_mut(), service.as_ref());
+            }
             let mut service = tick_service.borrow_mut();
             // Leaving the network takes the server with it.
             if tick_session.borrow().is_none() {
@@ -518,21 +783,56 @@ pub fn run(runtime: Handle, launch: &Launch) -> Result<(), slint::PlatformError>
         }
     });
 
-    // Everything above is wired up, so this behaves exactly like a person clicking.
+    let startup_is_assist = settings.ticket.is_some()
+        || settings.ssh_pubkey.is_some()
+        || settings
+            .code
+            .as_deref()
+            .and_then(|code| settings.target(code).ok())
+            .is_some_and(|target| match target {
+                Target::Ticket(_) => true,
+                Target::Direct(cred) => settings.granted_key(&cred).is_some(),
+            });
+
     if let Some(code) = &settings.code {
-        app.set_code(code.as_str().into());
         show_code_effect(&app, &settings, &ticked_for_key, code);
+        if !startup_is_assist {
+            app.set_code(code.as_str().into());
+        }
     }
+
     let key_is_usable = settings
         .ssh_pubkey
         .as_deref()
         .is_none_or(|key| store::parse_public_key(key).is_ok());
+
     if let Some(problem) = &launch.problem {
-        app.set_error_text(problem.as_str().into());
+        if launch.preconfigured && (startup_is_assist || launch.ticket.is_some()) {
+            app.set_assist_mode(true);
+            set_assist_failure(&app, "未能启动诊断通道", problem, false);
+        } else {
+            app.set_error_text(problem.as_str().into());
+        }
     } else if !key_is_usable {
-        app.set_error_text("启动配置里的 SSH 公钥无效".into());
+        if startup_is_assist {
+            app.set_assist_mode(true);
+            set_assist_failure(
+                &app,
+                "未能启动诊断通道",
+                "启动配置里的公钥格式有误。",
+                false,
+            );
+        } else {
+            app.set_error_text("启动配置里的 SSH 公钥无效".into());
+        }
     } else if let Some(code) = &settings.code {
+        if startup_is_assist {
+            app.set_assist_mode(true);
+        }
         app.invoke_confirm(code.as_str().into());
+    } else if let Some(ticket) = &settings.ticket {
+        *last_retry.borrow_mut() = Some(PendingRetry::Ticket(ticket.clone()));
+        begin_ticket_session(&app, &runtime, &attempt_gen, &ticket_tx, ticket.clone());
     }
 
     // Closing the window only hides it: the connection carries on until the

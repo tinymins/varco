@@ -108,21 +108,38 @@ VARCO_CREDENTIAL=<Code> VARCO_SSH_PUBKEY=<公钥> varco --ssh-only
 - **不能主动访问**：这台电脑不能访问其他成员。
 - **其他规则相同**：公钥、会话随退出结束等都和上面一样。Windows 版程序仍会请求管理员权限，远程 shell 也仍是管理员。macOS 和 Linux 加入时同样会请求系统密码让 SSH 以 root 运行；取消或授权失败时照常加入，SSH 退回当前用户。
 
-### 一键拉起
+### 一键拉起与快速援助
 
-把你的 SSH 公钥编进 Code，**只发这一段 Code**：对方粘贴、点确认，就同时完成入网和开启 SSH，默认用[仅 SSH 模式](#仅-ssh-模式)，不创建网卡。
+把你的 SSH 公钥编进 Code，或直接生成**内置好凭证的单个协助程序**发给客户：对方双击打开、同意系统授权，就会自动建立连接并进入“问题调试中”专属界面，默认用[仅 SSH 模式](#仅-ssh-模式)，不创建网卡。
 
-**生成**，三种方式都不需要联网，密钥不变，已配置的凭证继续有效：
+**分发内置凭证的快速援助程序（对方无需复制粘贴）**：
+
+- **管理后台直接分发**：在“我的账号设置”添加你的 SSH 公钥后，在工作区 Code 列表点“复制”：
+  - 点 **“复制下载链接”**（形如 `https://…/downloads#varco://…`，`#` 后的凭证不会进入反向代理访问日志），发给客户后网页会自动识别客户系统并下载内置该凭证的协助程序；
+  - 或点 **“下载协助包”**，直接下载对应系统的定制程序发给客户。
+- **命令行离线打包**：不需要访问服务端，直接将 Code（和公钥）写进任意平台的客户端模板（支持 Windows `.exe`、Linux 二进制与 macOS `.zip`）：
+
+```sh
+varco code pack \
+  --code <Code> \
+  --ssh-pubkey ~/.ssh/id_ed25519.pub \
+  --from ./varco-windows-x64.exe \
+  --output ./varco-assist.exe
+```
+
+- **EV 代码签名兼容**：
+  - 若服务端 `clients/` 目录放入的是**已带 Windows Authenticode（如 EV 证书）或 Apple Developer ID 签名的客户端**，后台和专属下载页**不会修改二进制的任何字节**（100% 保持原签名与单一文件哈希），而是自动通过 `varco-assist-<短票据>.exe` 文件名下发，客户端启动后经中继 TLS 端口兑换凭证；只要服务端未删除（吊销）对应 Code，该协助程序就长期有效。
+  - 在对客户端做 EV 签名前，可先执行 `varco code pack --lock-host vpn.example.com --from varco-windows-x64.exe -o varco-locked.exe`（仅锁定域名，不需要先搭好服务端）或 `--pin-from-code <任意本服Code>`（锁定服务端证书指纹，并把下载文件名缩短到 45 字符以内）再签名，防止已签名客户端被第三方挪作他用。
+
+**只生成联合 Code 文本**（三种方式都不需要联网，密钥不变，已配置的凭证继续有效）：
 
 - **窗口**：在加入页点“生成远程协助 Code”，填入 Code 和公钥，点“复制联合 Code”。
 - **已有 Code**：`varco code add-ssh-key --code <Code> --ssh-pubkey ~/.ssh/id_ed25519.pub`，不用改服务端配置，也不用重启。
-- **管理后台**：在“我的账号设置”添加公钥，Code 操作列的“复制”里就有每个公钥的联合 Code，随时可以再复制。
+- **管理后台**：在“我的账号设置”添加公钥，Code 操作列的“复制”里就有每个公钥的联合 Code。
 
 公钥可以写文件路径或公钥文本。
 
-**对方看到什么**：粘贴后、点确认前，窗口会用红字提示“这个 Code 会允许持有私钥的人远程控制这台电脑”，并显示公钥指纹。连接后已连接页也会显示指纹，从托盘退出即断开。
-
-**也可以不用粘贴**：把设置放在程序旁边的同名配置文件里（`varco-windows-x64.exe` 对应 `varco-windows-x64.toml`），或者写进一个 `.cmd`，对方双击就能连上：
+**也可以用旁路配置文件或脚本**：把设置放在程序旁边的同名配置文件里（`varco-windows-x64.exe` 对应 `varco-windows-x64.toml`），或者写进一个 `.cmd`：
 
 ```toml
 code = "varco://…"
@@ -138,10 +155,10 @@ ssh_only = false                           # 默认：有公钥时为 true
 "%~dp0varco-windows-x64.exe" --code "varco://…"
 ```
 
-- **优先级**：命令行（`--code`、`--ssh-pubkey`、`--server`、`--port`、`--ssh-only`）> 环境变量（`VARCO_CREDENTIAL`、`VARCO_SSH_PUBKEY`）> 配置文件。
+- **优先级**：命令行（`--code`、`--ssh-pubkey`、`--server`、`--port`、`--ssh-only`）> 环境变量（`VARCO_CREDENTIAL`、`VARCO_SSH_PUBKEY`）> 同名 `.toml` 配置文件 > 二进制内置槽位 > `varco-assist-<票据>` 文件名。
 - **改地址是安全的**：`server` 和 `port` 只改变连接目标，证书指纹和密钥仍来自 Code。指向别的服务器只会连接失败，密钥不会发出。
 - **写错不会被忽略**：配置文件有错、公钥或 Code 无效时不会连接，并提示原因。
-- **公钥不会被记住**：Code、配置文件或命令行带来的公钥不写入用户目录。
+- **公钥不会被记住**：Code、内置包、配置文件或命令行带来的公钥不写入用户目录。
 
 使用前请注意：
 

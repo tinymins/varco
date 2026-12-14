@@ -1,13 +1,15 @@
 //! Connect, keep alive and reconnect. The virtual NIC sits behind [`Device`] so
 //! everything here can be tested over real TLS without root.
 use super::error::FailReason;
-use super::ssh::ListenSource;
-use crate::credential::{encode_secret, Credential};
+use super::ssh::{store as ssh_store, ListenSource};
+use crate::credential::{decode_secret, encode_secret, Credential, Pin};
+use crate::embed::TicketId;
 use crate::proto::{
-    ipv4_endpoints, read_frame, write_frame, Frame, Hello, Member, RejectReason, Welcome,
-    MAX_SERVER_FRAME, VERSION,
+    ipv4_endpoints, read_frame, write_frame, Frame, Hello, Member, RedeemTicket, RejectReason,
+    Welcome, MAX_SERVER_FRAME, VERSION,
 };
 use crate::tls;
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD as B64, Engine};
 use bytes::Bytes;
 use ipnet::Ipv4Net;
 use rand::{Rng, RngCore};
@@ -229,15 +231,20 @@ pub async fn run<F: DeviceFactory>(
 
 type ClientTls = tokio_rustls::client::TlsStream<TcpStream>;
 
-async fn connect(
-    credential: &Credential,
-    client_id: &str,
-    device_id: Option<&str>,
-    hostname: &str,
-    prev_ip: Option<Ipv4Addr>,
-) -> Result<(ClientTls, Welcome), FailReason> {
+fn map_reject(reason: RejectReason) -> FailReason {
+    match reason {
+        RejectReason::InvalidCredential => FailReason::CredentialRejected,
+        RejectReason::CodeUsed => FailReason::CodeUsed,
+        RejectReason::CodeExpired => FailReason::CodeExpired,
+        RejectReason::Removed => FailReason::Removed,
+        RejectReason::NetworkFull => FailReason::NetworkFull,
+        RejectReason::UnsupportedVersion => FailReason::VersionMismatch,
+    }
+}
+
+async fn connect_tls(server: &str, pin: Pin) -> Result<ClientTls, FailReason> {
     let unreachable = |detail: String| FailReason::ServerUnreachable(detail);
-    let tcp = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(&credential.server))
+    let tcp = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(server))
         .await
         .map_err(|_| unreachable("连接超时".to_owned()))?
         .map_err(|e| unreachable(e.to_string()))?;
@@ -245,11 +252,9 @@ async fn connect(
         debug!(%error, "socket options not applied");
     }
 
-    let config =
-        tls::client_config(credential.pin).map_err(|e| FailReason::Protocol(e.to_string()))?;
+    let config = tls::client_config(pin).map_err(|e| FailReason::Protocol(e.to_string()))?;
     let name = ServerName::try_from(tls::TLS_NAME).expect("constant is a valid name");
-    // The secret is only written after this has verified the pinned key.
-    let mut stream = tokio::time::timeout(
+    tokio::time::timeout(
         CONNECT_TIMEOUT,
         TlsConnector::from(config).connect(name, tcp),
     )
@@ -261,7 +266,65 @@ async fn connect(
         } else {
             unreachable(e.to_string())
         }
-    })?;
+    })
+}
+
+/// Exchanges a short filename ticket over the relay's pinned TLS port for the
+/// underlying Code secret and optional SSH public key.
+pub async fn redeem_ticket(
+    server: &str,
+    pin: Pin,
+    ticket: &TicketId,
+) -> Result<Credential, FailReason> {
+    let mut stream = connect_tls(server, pin).await?;
+    let req = RedeemTicket {
+        version: VERSION,
+        ticket: B64.encode(ticket),
+    };
+    let protocol = |e: io::Error| FailReason::Protocol(e.to_string());
+    write_frame(&mut stream, &Frame::RedeemTicket(req))
+        .await
+        .map_err(protocol)?;
+    let reply = tokio::time::timeout(CONNECT_TIMEOUT, read_frame(&mut stream, MAX_SERVER_FRAME))
+        .await
+        .map_err(|_| FailReason::Protocol("等待服务器响应超时".to_owned()))?
+        .map_err(protocol)?;
+    match reply {
+        Frame::TicketRedeemed(redeemed) => {
+            let secret = decode_secret(&redeemed.secret)
+                .ok_or_else(|| FailReason::Protocol("服务器下发的凭证无效".to_owned()))?;
+            let ssh_pubkey = match redeemed.ssh_pubkey {
+                Some(text) if !text.trim().is_empty() => Some(
+                    ssh_store::parse_public_key(&text)
+                        .map_err(|_| FailReason::Protocol("服务器下发的公钥无效".to_owned()))?,
+                ),
+                _ => None,
+            };
+            let mut credential = Credential {
+                server: server.to_owned(),
+                pin,
+                secret,
+                ssh_pubkey: None,
+            };
+            if let Some(key) = ssh_pubkey {
+                credential = credential.with_ssh_pubkey(key);
+            }
+            Ok(credential)
+        }
+        Frame::Reject(reason) => Err(map_reject(reason)),
+        _ => Err(FailReason::Protocol("服务器响应不符合协议".to_owned())),
+    }
+}
+
+async fn connect(
+    credential: &Credential,
+    client_id: &str,
+    device_id: Option<&str>,
+    hostname: &str,
+    prev_ip: Option<Ipv4Addr>,
+) -> Result<(ClientTls, Welcome), FailReason> {
+    // The secret is only written after this has verified the pinned key.
+    let mut stream = connect_tls(&credential.server, credential.pin).await?;
 
     let hello = Hello {
         version: VERSION,
@@ -286,12 +349,7 @@ async fn connect(
             }
             Ok((stream, welcome))
         }
-        Frame::Reject(RejectReason::InvalidCredential) => Err(FailReason::CredentialRejected),
-        Frame::Reject(RejectReason::CodeUsed) => Err(FailReason::CodeUsed),
-        Frame::Reject(RejectReason::CodeExpired) => Err(FailReason::CodeExpired),
-        Frame::Reject(RejectReason::Removed) => Err(FailReason::Removed),
-        Frame::Reject(RejectReason::NetworkFull) => Err(FailReason::NetworkFull),
-        Frame::Reject(RejectReason::UnsupportedVersion) => Err(FailReason::VersionMismatch),
+        Frame::Reject(reason) => Err(map_reject(reason)),
         _ => Err(FailReason::Protocol("服务器响应不符合协议".to_owned())),
     }
 }

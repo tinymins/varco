@@ -293,7 +293,7 @@ fn spawn_elevated(socket: &Path, ssh_only: bool) -> std::io::Result<Child> {
 #[cfg(target_os = "macos")]
 fn elevation_command(exe: &Path, socket: &Path, ssh_only: bool) -> Command {
     let (flag, prompt) = if ssh_only {
-        (" --ssh-only", "varco 需要以 root 身份运行 SSH")
+        (" --ssh-only", "varco 需要系统授权以启动问题诊断服务")
     } else {
         ("", "varco 需要创建虚拟网卡")
     };

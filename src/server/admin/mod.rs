@@ -44,6 +44,8 @@ const LIMITER_MEMORY: Duration = Duration::from_secs(3600);
 const LIMITER_PRUNE_ABOVE: usize = 1024;
 /// Each password check takes tens of megabytes for a moment.
 const CONCURRENT_PASSWORD_CHECKS: usize = 4;
+/// Re-packing a macOS `.app.zip` inflates ~16 MiB briefly.
+const CONCURRENT_ZIP_PACKS: usize = 2;
 const DEFAULT_PAGE: u32 = 100;
 const MAX_PAGE: u32 = 500;
 const CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; \
@@ -108,6 +110,8 @@ pub struct Console {
     pin: Pin,
     limiter: Mutex<Limiter>,
     password_checks: Semaphore,
+    zip_packs: Semaphore,
+    template_cache: Mutex<HashMap<PathBuf, downloads::TemplateMeta>>,
     /// Checked when the username does not exist, so a miss takes as long as a hit.
     decoy_hash: String,
     /// Where the downloadable clients may be, in the order to look.
@@ -131,6 +135,8 @@ impl Console {
             pin,
             limiter: Mutex::default(),
             password_checks: Semaphore::new(CONCURRENT_PASSWORD_CHECKS),
+            zip_packs: Semaphore::new(CONCURRENT_ZIP_PACKS),
+            template_cache: Mutex::default(),
             decoy_hash: hash_password("decoy").expect("hashing a constant"),
             client_dirs,
         })
@@ -539,7 +545,12 @@ pub fn router(console: Arc<Console>) -> Router {
         )
         .route("/downloads.js", get(downloads_script))
         .route("/api/downloads", get(downloads::catalog))
+        .route("/api/downloads/prepare", post(downloads::prepare_assist))
         .route("/downloads/{file}", get(downloads::download))
+        .route(
+            "/downloads/assist/{ticket}/{file}",
+            get(downloads::download_assist),
+        )
         .route("/api/login", post(a::login))
         .route("/api/logout", post(a::logout))
         .route("/api/me", get(a::me))

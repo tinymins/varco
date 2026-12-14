@@ -121,6 +121,18 @@ impl Harness {
         let (status, _, value) = self.send(method, uri, &cookie, body).await;
         (status, value)
     }
+
+    async fn get_bytes(&self, uri: &str) -> (StatusCode, HeaderMap, axum::body::Bytes) {
+        let request = Request::builder()
+            .method(Method::GET)
+            .uri(uri)
+            .body(Body::empty())
+            .unwrap();
+        let response = router(self.console.clone()).oneshot(request).await.unwrap();
+        let (parts, body) = response.into_parts();
+        let bytes = to_bytes(body, usize::MAX).await.unwrap();
+        (parts.status, parts.headers, bytes)
+    }
 }
 
 #[derive(Clone)]
@@ -185,7 +197,9 @@ const ROUTES: &[(&str, &str, Needs)] = &[
     ("GET", "/downloads", Needs::Nothing),
     ("GET", "/downloads.js", Needs::Nothing),
     ("GET", "/api/downloads", Needs::Nothing),
+    ("POST", "/api/downloads/prepare", Needs::Nothing),
     ("GET", "/downloads/{file}", Needs::Nothing),
+    ("GET", "/downloads/assist/{ticket}/{file}", Needs::Nothing),
     ("GET", "/api/w/{ws}", Needs::Member),
     ("GET", "/api/w/{ws}/members", Needs::Member),
     ("POST", "/api/w/{ws}/members/kick", Needs::Member),
@@ -1581,4 +1595,158 @@ async fn ssh_keys_belong_to_one_person() {
     assert_eq!(status, StatusCode::NO_CONTENT);
     let (_, _, mine) = h.send(Method::GET, uri, &alice, None).await;
     assert_eq!(mine, json!([]));
+}
+
+#[tokio::test]
+async fn assist_downloads_patch_unsigned_slots_preserve_ev_signatures_and_honor_revocation() {
+    use crate::embed::{self, Embedded, ParsedTicket};
+
+    let h = harness("assist-downloads");
+    set_public_addr(&h);
+    std::fs::create_dir_all(&h.clients).unwrap();
+
+    // 1. Unsigned Linux binary carrying an empty 4 KiB slot.
+    let empty_slot = embed::build_slot(&Embedded::default()).unwrap();
+    let mut unsigned_elf = vec![0x7f, b'E', b'L', b'F'];
+    unsigned_elf.extend_from_slice(&[0x11; 600]);
+    unsigned_elf.extend_from_slice(&empty_slot);
+    unsigned_elf.extend_from_slice(&[0x22; 400]);
+    std::fs::write(h.clients.join("varco-linux-x64"), &unsigned_elf).unwrap();
+
+    // Helper to build a PE32+ binary with an optional Authenticode security directory
+    // and an embedded slot.
+    let make_pe = |embedded: &Embedded, signed: bool| {
+        let mut pe = vec![0u8; 512];
+        pe[0..2].copy_from_slice(b"MZ");
+        pe[0x3c..0x40].copy_from_slice(&128u32.to_le_bytes());
+        pe[128..132].copy_from_slice(b"PE\0\0");
+        let opt = 128 + 24;
+        pe[opt..opt + 2].copy_from_slice(&0x20bu16.to_le_bytes());
+        pe[opt + 108..opt + 112].copy_from_slice(&16u32.to_le_bytes());
+        if signed {
+            let sec = opt + 112 + 32;
+            pe[sec..sec + 4].copy_from_slice(&4096u32.to_le_bytes());
+            pe[sec + 4..sec + 8].copy_from_slice(&1024u32.to_le_bytes());
+        }
+        pe.extend_from_slice(&embed::build_slot(embedded).unwrap());
+        pe.extend_from_slice(&[0xfe; 256]);
+        pe
+    };
+
+    // 2. Pre-pinned EV-signed Windows x64 binary.
+    let pinned_embed = Embedded {
+        pinned_pin: Some(embed::encode_pin(&h.console.pin)),
+        pinned_server: Some("203.0.113.7:8443".into()),
+        ..Embedded::default()
+    };
+    let signed_pinned_exe = make_pe(&pinned_embed, true);
+    std::fs::write(h.clients.join("varco-windows-x64.exe"), &signed_pinned_exe).unwrap();
+
+    // 3. Stock unpinned EV-signed Windows arm64 binary.
+    let signed_stock_exe = make_pe(&Embedded::default(), true);
+    std::fs::write(h.clients.join("varco-windows-arm64.exe"), &signed_stock_exe).unwrap();
+
+    // Create a permanent Code + SSH key and prepare an assist ticket.
+    h.as_root(
+        Method::POST,
+        "/api/me/ssh-keys",
+        Some(json!({"public_key": SSH_KEY})),
+    )
+    .await;
+    let codes_uri = format!("/api/w/{}/codes", h.a);
+    let (_, created) = h.as_root(Method::POST, &codes_uri, Some(json!({}))).await;
+    let code_id = created["id"].as_str().unwrap();
+    let (_, copies) = h
+        .as_root(Method::GET, &format!("{codes_uri}/{code_id}/copies"), None)
+        .await;
+    let joint_code = copies["keyed"][0]["code"].as_str().unwrap();
+
+    let (status, _, prepared) = h
+        .send(
+            Method::POST,
+            "/api/downloads/prepare",
+            &Credential_::None,
+            Some(json!({"code": joint_code})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{prepared}");
+    let ticket_b64 = prepared["ticket"].as_str().unwrap();
+
+    // Unsigned binary gets its 4 KiB slot patched in-stream with the joint Code.
+    let (status, headers, linux_bytes) = h
+        .get_bytes(&format!("/downloads/assist/{ticket_b64}/varco-linux-x64"))
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(linux_bytes.len(), unsigned_elf.len());
+    assert_eq!(
+        headers["content-disposition"],
+        "attachment; filename=\"varco-assist-linux-x64\""
+    );
+    let slot_cfg = embed::inspect_binary_slot(&linux_bytes).unwrap().unwrap();
+    assert_eq!(slot_cfg.code.as_deref(), Some(joint_code));
+
+    // Pre-pinned EV-signed exe stays byte-for-byte identical and gets a short ticket name.
+    let (status, headers, x64_bytes) = h
+        .get_bytes(&format!(
+            "/downloads/assist/{ticket_b64}/varco-windows-x64.exe"
+        ))
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(x64_bytes.as_ref(), signed_pinned_exe.as_slice());
+    let cd = headers["content-disposition"].to_str().unwrap();
+    let fname = cd
+        .strip_prefix("attachment; filename=\"")
+        .unwrap()
+        .strip_suffix('"')
+        .unwrap();
+    assert!(fname.len() <= 48, "short filename expected, got {fname}");
+    assert!(matches!(
+        embed::extract_ticket_from_name(fname),
+        Some(ParsedTicket::Pinned { .. })
+    ));
+
+    // Unpinned EV-signed exe also stays byte-for-byte identical and gets a self-contained ticket.
+    let (status, headers, arm_bytes) = h
+        .get_bytes(&format!(
+            "/downloads/assist/{ticket_b64}/varco-windows-arm64.exe"
+        ))
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(arm_bytes.as_ref(), signed_stock_exe.as_slice());
+    let cd = headers["content-disposition"].to_str().unwrap();
+    let fname = cd
+        .strip_prefix("attachment; filename=\"")
+        .unwrap()
+        .strip_suffix('"')
+        .unwrap();
+    match embed::extract_ticket_from_name(fname).unwrap() {
+        ParsedTicket::Full { server, pin, .. } => {
+            assert_eq!(server, "203.0.113.7:8443");
+            assert_eq!(pin, h.console.pin);
+        }
+        other => panic!("expected Full ticket, got {other:?}"),
+    }
+
+    // Revoking the Code invalidates both prepare and download_assist immediately.
+    h.as_root(
+        Method::DELETE,
+        &format!("{codes_uri}/{code_id}"),
+        Some(json!({})),
+    )
+    .await;
+    let (status, _, _) = h
+        .get_bytes(&format!(
+            "/downloads/assist/{ticket_b64}/varco-windows-x64.exe"
+        ))
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _, _) = h
+        .send(
+            Method::POST,
+            "/api/downloads/prepare",
+            &Credential_::None,
+            Some(json!({"code": joint_code})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
 }

@@ -1168,3 +1168,47 @@ async fn connections_and_traffic_are_recorded() {
     }
     panic!("the connection's end was not recorded");
 }
+
+#[tokio::test]
+async fn assist_ticket_redeems_over_tls_until_revoked() {
+    let server = start_managed("assist_ticket").await;
+    let pubkey = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl";
+    let (record, secret) = server
+        .store
+        .create_code(
+            server.a,
+            CodeLimits::default(),
+            "permanent assist",
+            unix_now(),
+        )
+        .unwrap();
+    let ticket = server
+        .store
+        .ensure_assist_ticket(&secret, Some(pubkey), None, unix_now())
+        .unwrap()
+        .unwrap();
+
+    let addr = server.addr.to_string();
+    let cred1 = engine::redeem_ticket(&addr, server.identity.pin, &ticket)
+        .await
+        .unwrap();
+    assert_eq!(cred1.secret, secret);
+    assert_eq!(cred1.ssh_pubkey_text().as_deref(), Some(pubkey));
+
+    // Permanent ticket can be redeemed again and joins the workspace normally.
+    let cred2 = engine::redeem_ticket(&addr, server.identity.pin, &ticket)
+        .await
+        .unwrap();
+    let mut peer = spawn_peer(server.addr, cred2.pin, cred2.secret, "customer");
+    let net = peer.connected().await;
+    assert_eq!(net.ip, Ipv4Addr::new(10, 1, 0, 1));
+
+    // Revoking the Code on the server disconnects the peer and invalidates the ticket.
+    server.hub.delete_code(server.a, &record.id).unwrap();
+    let err = engine::redeem_ticket(&addr, server.identity.pin, &ticket)
+        .await
+        .unwrap_err();
+    assert_eq!(err, FailReason::CredentialRejected);
+    let _ = peer.stop.send(true);
+    let _ = peer.task.await;
+}

@@ -11,7 +11,8 @@ use russh::keys::PublicKey;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use varco::core::ssh::store;
-use varco::credential::compose;
+use varco::credential::{compose, Credential};
+use varco::embed::{self, Embedded};
 use varco::launch::{self, Launch, Options};
 
 #[derive(Parser)]
@@ -105,6 +106,43 @@ enum CodeAction {
         #[arg(long, value_name = "KEY")]
         ssh_pubkey: String,
     },
+    /// 生成内置连接配置（或预锁定服务端供 EV 签名使用）的客户端程序包
+    Pack {
+        /// 内置进客户端的 Code（与 --pin-from-code 二选一）
+        #[arg(long, value_name = "CODE", conflicts_with = "pin_from_code")]
+        code: Option<String>,
+        /// 允许接入内置 SSH 的公钥（文件路径或公钥文本）
+        #[arg(long, value_name = "KEY", conflicts_with = "pin_from_code")]
+        ssh_pubkey: Option<String>,
+        /// 改用这个服务端地址，代替 Code 里的
+        #[arg(long, value_name = "HOST")]
+        server: Option<String>,
+        /// 改用这个服务端端口，代替 Code 里的
+        #[arg(long, value_name = "PORT")]
+        port: Option<u16>,
+        /// 是否使用仅 SSH 模式（不创建虚拟网卡）
+        #[arg(
+            long,
+            num_args = 0..=1,
+            require_equals = true,
+            default_missing_value = "true",
+            value_name = "BOOL",
+            conflicts_with = "pin_from_code"
+        )]
+        ssh_only: Option<bool>,
+        /// 仅从该 Code 提取服务端地址与证书指纹写入客户端（不含密钥），供 EV 签名前锁定服务端使用
+        #[arg(long, value_name = "CODE")]
+        pin_from_code: Option<String>,
+        /// 限制该客户端仅允许连接指定的域名或 IP（多个用逗号分隔，如 varco.example.com），可单独使用或与 --code / --pin-from-code 组合
+        #[arg(long, value_name = "HOST")]
+        lock_host: Option<String>,
+        /// 模板客户端路径（Windows .exe、Linux 二进制或 macOS .zip）；不传则使用当前程序自身
+        #[arg(long, value_name = "PATH")]
+        from: Option<PathBuf>,
+        /// 输出文件路径
+        #[arg(short, long, value_name = "PATH")]
+        output: PathBuf,
+    },
 }
 
 /// A path or the key itself. Never echoes the input, which could be a private key
@@ -117,6 +155,148 @@ fn read_public_key(argument: &str) -> Result<PublicKey> {
         argument.to_owned()
     };
     Ok(store::parse_public_key(&text)?)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn pack_command(
+    code: Option<String>,
+    ssh_pubkey: Option<String>,
+    server: Option<String>,
+    port: Option<u16>,
+    ssh_only: Option<bool>,
+    pin_from_code: Option<String>,
+    lock_host: Option<String>,
+    from: Option<PathBuf>,
+    output: &Path,
+) -> Result<ExitCode> {
+    let source = match from {
+        Some(path) => path,
+        None => {
+            std::env::current_exe().context("无法定位当前程序自身，请用 --from 指定模板路径")?
+        }
+    };
+    let bytes =
+        std::fs::read(&source).with_context(|| format!("无法读取模板文件 {}", source.display()))?;
+
+    let existing = if embed::is_zip(&bytes) {
+        embed::inspect_macos_zip(&bytes)
+            .map(|info| info.embedded)
+            .unwrap_or(None)
+    } else {
+        embed::inspect_binary_slot(&bytes).unwrap_or(None)
+    };
+
+    let lock_host_clean = lock_host
+        .map(|h| {
+            h.split(',')
+                .map(|part| {
+                    part.trim()
+                        .trim_start_matches("https://")
+                        .trim_start_matches("http://")
+                        .trim_end_matches('/')
+                        .to_ascii_lowercase()
+                })
+                .filter(|part| !part.is_empty())
+                .collect::<Vec<_>>()
+                .join(",")
+        })
+        .filter(|h| !h.is_empty());
+    let effective_lock = lock_host_clean
+        .clone()
+        .or_else(|| existing.as_ref().and_then(|e| e.locked_host.clone()));
+
+    let (embedded, summary) = if let Some(sample) = pin_from_code {
+        let cred = Credential::parse(&sample)
+            .map_err(|_| anyhow::anyhow!("--pin-from-code 中的 Code 格式不正确"))?
+            .with_address(server.as_deref(), port)
+            .map_err(|_| anyhow::anyhow!("服务端地址或端口无效"))?;
+        let embedded = Embedded {
+            pinned_pin: Some(embed::encode_pin(&cred.pin)),
+            pinned_server: Some(cred.server.clone()),
+            locked_host: effective_lock,
+            ..Embedded::default()
+        };
+        if !embed::host_matches_lock(&cred.server, &embedded.locked_hosts()) {
+            anyhow::bail!("--pin-from-code 中的服务端地址不在 --lock-host 允许范围内");
+        }
+        let summary = format!(
+            "已写入绑定服务端 {}（不含密钥，可继续使用 EV 证书签名）",
+            cred.server
+        );
+        (embedded, summary)
+    } else if let Some(raw_code) = code {
+        let mut cred =
+            Credential::parse(&raw_code).map_err(|_| anyhow::anyhow!("Code 格式不正确"))?;
+        if let Some((_, expected_pin)) = existing.as_ref().and_then(|e| e.pinned().ok().flatten()) {
+            if cred.pin != expected_pin {
+                anyhow::bail!("Code 的证书指纹与模板程序绑定的服务端不一致");
+            }
+        }
+        if let Some(key_arg) = ssh_pubkey {
+            let key = read_public_key(&key_arg)?;
+            cred = cred.with_ssh_pubkey(key);
+        }
+        let target_cred = cred
+            .clone()
+            .with_address(server.as_deref(), port)
+            .map_err(|_| anyhow::anyhow!("服务端地址或端口无效"))?;
+        let embedded = Embedded {
+            code: Some(cred.encode()),
+            server,
+            port,
+            ssh_pubkey: None,
+            ssh_only,
+            pinned_pin: existing.as_ref().and_then(|e| e.pinned_pin.clone()),
+            pinned_server: existing.as_ref().and_then(|e| e.pinned_server.clone()),
+            locked_host: effective_lock,
+        };
+        if !embed::host_matches_lock(&target_cred.server, &embedded.locked_hosts()) {
+            anyhow::bail!(
+                "Code 目标地址 {} 不在允许的锁定域名范围内",
+                target_cred.server
+            );
+        }
+        let key_note = match &cred.ssh_pubkey {
+            Some(key) => format!("，内置诊断公钥 {}", store::fingerprint(key)),
+            None => String::new(),
+        };
+        let summary = format!("服务端 {}{key_note}", target_cred.server);
+        (embedded, summary)
+    } else if let Some(locked) = lock_host_clean {
+        let summary = format!("已锁定允许连接域名 {locked}（不含密钥，可继续签名）");
+        let embedded = Embedded {
+            pinned_pin: existing.as_ref().and_then(|e| e.pinned_pin.clone()),
+            pinned_server: existing.as_ref().and_then(|e| e.pinned_server.clone()),
+            locked_host: Some(locked),
+            ..Embedded::default()
+        };
+        (embedded, summary)
+    } else {
+        anyhow::bail!(
+            "请提供 --code（内置凭证）、--pin-from-code（锁定服务端指纹）或 --lock-host（锁定域名）"
+        );
+    };
+
+    let packed = embed::pack_artifact(&bytes, &embedded).map_err(|err| match err {
+        embed::PackError::SignedBinary => anyhow::anyhow!(
+            "{err}；请在签名前执行 pack，或将已签名的客户端放入服务端 clients/ 目录由后台按短票据文件名免重签分发"
+        ),
+        other => anyhow::anyhow!("{other}"),
+    })?;
+
+    if let Some(parent) = output.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("无法创建目录 {}", parent.display()))?;
+    }
+    std::fs::write(output, &packed).with_context(|| format!("无法写入 {}", output.display()))?;
+    #[cfg(unix)]
+    if !embed::is_zip(&packed) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(output, std::fs::Permissions::from_mode(0o755))
+            .with_context(|| format!("无法设置执行权限 {}", output.display()))?;
+    }
+    println!("已生成 {}（{summary}）", output.display());
+    Ok(ExitCode::SUCCESS)
 }
 
 fn init_logging() {
@@ -239,9 +419,33 @@ fn main() -> Result<ExitCode> {
                 "服务端 {}，公钥 {}",
                 composed.server, composed.key_fingerprint
             );
-            println!("对方点确认后，持有这把私钥的人能远程控制对方电脑。");
+            println!("对方打开连接后，可使用对应私钥接入一对一问题诊断。");
             Ok(ExitCode::SUCCESS)
         }
+        Some(Command::Code {
+            action:
+                CodeAction::Pack {
+                    code,
+                    ssh_pubkey,
+                    server,
+                    port,
+                    ssh_only,
+                    pin_from_code,
+                    lock_host,
+                    from,
+                    output,
+                },
+        }) => pack_command(
+            code,
+            ssh_pubkey,
+            server,
+            port,
+            ssh_only,
+            pin_from_code,
+            lock_host,
+            from,
+            &output,
+        ),
         #[cfg(unix)]
         Some(Command::Stop { pid }) => cli::stop(pid),
         #[cfg(unix)]

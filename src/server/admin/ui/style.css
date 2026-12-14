@@ -281,9 +281,10 @@ main > * { min-width: 0; }
 
 .dialog-form .notice { margin: 0; }
 .secret-row { display: grid; gap: 6px; min-width: 0; }
-.secret-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.secret-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 12px; }
 .secret-label { display: grid; gap: 2px; min-width: 0; overflow-wrap: anywhere; }
 .secret-hint { color: var(--muted); font-size: 12px; }
+.secret-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
 .secret-head .btn { flex: none; }
 .secret-text { display: block; padding: 8px 10px; border: 1px solid var(--line); border-radius: var(--radius-s); background: var(--surface-2); word-break: break-all; font-size: 13px; }
 

@@ -319,19 +319,75 @@ function limitText(code) {
   return parts.join("，") || "永久";
 }
 
+function assistActionsFor(codeSecret, clients) {
+  const linkUrl = new URL("downloads#" + codeSecret, location.href).href;
+  const linkHolder = el("span", { hidden: true }, linkUrl);
+  let timer;
+  const copyLink = button("复制下载链接", {
+    size: "sm",
+    onclick: async () => {
+      const ok = await copyText(linkUrl, linkHolder);
+      copyLink.lastChild.textContent = ok ? "链接已复制" : "复制失败";
+      clearTimeout(timer);
+      timer = setTimeout(() => { copyLink.lastChild.textContent = "复制下载链接"; }, 2000);
+    },
+  });
+  if (!clients.length) return [linkHolder, copyLink];
+
+  const trigger = button("下载协助包", { size: "sm", icon: "chevron" });
+  dropdownMenu(trigger, [{
+    title: "选择客户系统（内置此凭证）",
+    items: clients.map((c) => ({
+      label: c.platform + " · " + c.arch,
+      hint: bytes(c.size),
+      onselect: async () => {
+        try {
+          setBusy(trigger, true);
+          const { ticket } = await api("POST", "downloads/prepare", { code: codeSecret });
+          const link = el("a", {
+            href: "downloads/assist/" + encodeURIComponent(ticket) + "/" + encodeURIComponent(c.file),
+          });
+          document.body.append(link);
+          link.click();
+          link.remove();
+        } catch (error) {
+          toast(error.message, "error");
+        } finally {
+          setBusy(trigger, false);
+        }
+      },
+    })),
+  }]);
+  return [linkHolder, copyLink, trigger];
+}
+
 async function showCodeCopies(id) {
-  const copies = await api("GET", wsPath("/codes/" + id + "/copies"));
+  const [copies, catalog] = await Promise.all([
+    api("GET", wsPath("/codes/" + id + "/copies")),
+    api("GET", "downloads").catch(() => ({ clients: [] })),
+  ]);
+  const clients = catalog.clients ?? [];
   const rows = el("div", { class: "code-copies" });
   const modes = el("div", { class: "address-modes" });
   const draw = (useIp) => {
     const shown = useIp ? copies.ip : copies;
     rows.replaceChildren(
       ...[
-        secretRow({ label: "默认 Code", hint: "只入网", secret: shown.code }),
+        secretRow({
+          label: "默认 Code",
+          hint: "只入网",
+          secret: shown.code,
+          actions: assistActionsFor(shown.code, clients),
+        }),
         copies.keyed.length
-          ? notice("联合 Code 让对方粘贴后入网并开启 SSH，持有对应私钥的人能远程控制对方电脑，只发给知情并同意的人。", "warn")
-          : el("p", { class: "muted" }, "在“我的账号设置”里添加 SSH 公钥后，这里会多出对应的联合 Code。"),
-        ...shown.keyed.map((key) => secretRow({ label: "联合 Code：" + key.name, hint: key.fingerprint, secret: key.code })),
+          ? el("p", { class: "muted" }, "发给客户“下载链接”或“协助包”后，对方打开即可自动建立一对一诊断连接，无需手动填写配置。")
+          : el("p", { class: "muted" }, "在“我的账号设置”里添加 SSH 公钥后，这里会多出对应的快速援助包与联合 Code。"),
+        ...shown.keyed.map((key) => secretRow({
+          label: "快速援助：" + key.name,
+          hint: key.fingerprint,
+          secret: key.code,
+          actions: assistActionsFor(key.code, clients),
+        })),
       ]);
     if (!copies.ip) return;
     modes.replaceChildren(
@@ -339,7 +395,7 @@ async function showCodeCopies(id) {
       button("IP " + copies.ip.address, { id: "address-ip", size: "sm", variant: useIp ? "primary" : undefined, onclick: () => draw(true) }));
   };
   draw(false);
-  sheet({ title: "复制 Code" },
+  sheet({ title: "复制 Code 与分发协助包" },
     copies.ip && [modes, el("p", { class: "muted" }, "对方 DNS 有故障时发 IP 版。服务器换 IP 后，IP 版 Code 会连不上。")],
     copies.ip_error && notice(copies.ip_error, "warn"),
     rows);
@@ -729,7 +785,7 @@ async function viewMe() {
   return [
     card("密码", { action: addButton("修改密码", "my-password", changePassword) },
       el("p", { class: "muted" }, "修改后，你在其他地方的登录会被退出。")),
-    card("SSH 公钥", { action: addButton("添加公钥", "ssh-key-new", sshKeyDialog), hint: "添加后，复制 Code 时会多出每个公钥的联合 Code。对方粘贴联合 Code 后，持有对应私钥的人能远程控制对方电脑。" },
+    card("SSH 公钥", { action: addButton("添加公钥", "ssh-key-new", sshKeyDialog), hint: "添加后，复制 Code 时会多出对应的快速援助包、专属下载链接与联合 Code，方便一对一排查问题。" },
       dataTable(["名称", "指纹", "添加时间", "操作"],
         keys.map((k) => [
           k.name,

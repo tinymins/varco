@@ -20,6 +20,8 @@ const T_PACKET: u8 = 4;
 const T_PING: u8 = 5;
 const T_PONG: u8 = 6;
 const T_MEMBERS: u8 = 7;
+const T_REDEEM_TICKET: u8 = 8;
+const T_TICKET_REDEEMED: u8 = 9;
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Hello {
@@ -77,6 +79,37 @@ pub enum Frame {
     Ping(u64),
     Pong(u64),
     Members(Vec<Member>),
+    RedeemTicket(RedeemTicket),
+    TicketRedeemed(TicketRedeemed),
+}
+
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RedeemTicket {
+    pub version: u32,
+    pub ticket: String,
+}
+
+impl fmt::Debug for RedeemTicket {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RedeemTicket")
+            .field("version", &self.version)
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TicketRedeemed {
+    pub secret: String,
+    #[serde(default)]
+    pub ssh_pubkey: Option<String>,
+}
+
+impl fmt::Debug for TicketRedeemed {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TicketRedeemed")
+            .field("has_ssh_pubkey", &self.ssh_pubkey.is_some())
+            .finish_non_exhaustive()
+    }
 }
 
 fn invalid(message: impl Into<String>) -> io::Error {
@@ -90,6 +123,8 @@ impl Frame {
             Frame::Welcome(v) => (T_WELCOME, Some(serde_json::to_vec(v)?)),
             Frame::Reject(v) => (T_REJECT, Some(serde_json::to_vec(v)?)),
             Frame::Members(v) => (T_MEMBERS, Some(serde_json::to_vec(v)?)),
+            Frame::RedeemTicket(v) => (T_REDEEM_TICKET, Some(serde_json::to_vec(v)?)),
+            Frame::TicketRedeemed(v) => (T_TICKET_REDEEMED, Some(serde_json::to_vec(v)?)),
             Frame::Packet(_) => (T_PACKET, None),
             Frame::Ping(_) => (T_PING, None),
             Frame::Pong(_) => (T_PONG, None),
@@ -126,6 +161,8 @@ impl Frame {
             T_PACKET => Frame::Packet(body),
             T_PING => Frame::Ping(nonce(&body)?),
             T_PONG => Frame::Pong(nonce(&body)?),
+            T_REDEEM_TICKET => Frame::RedeemTicket(serde_json::from_slice(&body)?),
+            T_TICKET_REDEEMED => Frame::TicketRedeemed(serde_json::from_slice(&body)?),
             other => return Err(invalid(format!("unknown frame type {other}"))),
         })
     }
@@ -201,6 +238,14 @@ mod tests {
                 hostname: "a".into(),
                 ip: Ipv4Addr::new(10, 0, 0, 1),
             }]),
+            Frame::RedeemTicket(RedeemTicket {
+                version: VERSION,
+                ticket: "tok".into(),
+            }),
+            Frame::TicketRedeemed(TicketRedeemed {
+                secret: "sec".into(),
+                ssh_pubkey: Some("ssh-ed25519 AAAA".into()),
+            }),
         ];
         for frame in frames {
             assert_eq!(round_trip(frame.clone()).await, frame);

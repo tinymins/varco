@@ -5,10 +5,10 @@ use std::io::{IsTerminal, Write};
 use std::process::ExitCode;
 use tokio::runtime::Handle;
 use varco::core::backend::{self, Connection};
-use varco::core::engine::{Phase, Status};
+use varco::core::engine::{self, Phase, Status};
 use varco::core::ssh::{self, store, SshService, SshState};
 use varco::credential::Credential;
-use varco::launch::Launch;
+use varco::launch::{Launch, Target};
 
 pub const CREDENTIAL_ENV: &str = "VARCO_CREDENTIAL";
 /// Setting this turns the SSH server on, for machines with no window to click.
@@ -83,9 +83,23 @@ pub async fn run(launch: Launch, #[cfg(unix)] start: Start) -> Result<ExitCode> 
     if let Some(problem) = &launch.problem {
         return Ok(fail(problem));
     }
-    let credential = match launch.credential(&read_code(launch.code.as_deref())?) {
-        Ok(credential) => credential,
-        Err(message) => return Ok(fail(&message)),
+    let credential = if launch.code.is_none() {
+        if let Some(ticket) = &launch.ticket {
+            match engine::redeem_ticket(&ticket.server, ticket.pin, &ticket.ticket).await {
+                Ok(credential) => credential,
+                Err(reason) => return Ok(fail(&reason.to_string())),
+            }
+        } else {
+            match resolve_cli_input(&launch, &read_code(None)?).await {
+                Ok(credential) => credential,
+                Err(message) => return Ok(fail(&message)),
+            }
+        }
+    } else {
+        match resolve_cli_input(&launch, &read_code(launch.code.as_deref())?).await {
+            Ok(credential) => credential,
+            Err(message) => return Ok(fail(&message)),
+        }
     };
     let ssh_only = launch.ssh_only_for(&credential);
     // Checked before joining: a key that was asked for and cannot work should
@@ -100,7 +114,7 @@ pub async fn run(launch: Launch, #[cfg(unix)] start: Start) -> Result<ExitCode> 
     if let (Some(key), Some((allowed, _))) = (&credential.ssh_pubkey, &ssh_keys) {
         if key.key_data() == allowed.key_data() {
             println!(
-                "这个 Code 会允许持有私钥的人远程控制这台电脑（公钥 {}）",
+                "已启用一对一远程诊断通道（公钥 {}）",
                 store::fingerprint(allowed)
             );
         }
@@ -132,6 +146,18 @@ pub async fn run(launch: Launch, #[cfg(unix)] start: Start) -> Result<ExitCode> 
         return Ok(ExitCode::FAILURE);
     }
     Ok(ExitCode::SUCCESS)
+}
+
+async fn resolve_cli_input(
+    launch: &Launch,
+    input: &str,
+) -> std::result::Result<Credential, String> {
+    match launch.target(input)? {
+        Target::Direct(credential) => Ok(credential),
+        Target::Ticket(ticket) => engine::redeem_ticket(&ticket.server, ticket.pin, &ticket.ticket)
+            .await
+            .map_err(|reason| reason.to_string()),
+    }
 }
 
 fn join(runtime: &Handle, credential: Credential, ssh_only: bool) -> Connection {

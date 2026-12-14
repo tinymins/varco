@@ -1,7 +1,9 @@
 //! What the client should do on start, for packages that need no typing: settings
-//! come from the command line, the environment, and a file beside the executable.
+//! come from the command line, the environment, a file beside the executable, a
+//! 4 KiB slot inside the binary, or a `varco-assist-<ticket>` download name.
 use crate::core::error::FailReason;
-use crate::credential::Credential;
+use crate::credential::{Credential, Pin};
+use crate::embed::{self, Embedded, ParsedTicket, TicketId};
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
 
@@ -16,16 +18,35 @@ pub struct Options {
     pub ssh_only: Option<bool>,
 }
 
+#[derive(Clone, PartialEq, Eq)]
+pub struct ResolvedTicket {
+    pub ticket: TicketId,
+    pub server: String,
+    pub pin: Pin,
+}
+
+pub enum Target {
+    Direct(Credential),
+    Ticket(ResolvedTicket),
+}
+
 #[derive(Clone, Default)]
 pub struct Launch {
     pub code: Option<String>,
+    pub ticket: Option<ResolvedTicket>,
     pub server: Option<String>,
     pub port: Option<u16>,
     pub ssh_pubkey: Option<String>,
     pub ssh_only: bool,
     /// Said outright, so a key inside the Code must not change it.
     pub ssh_only_explicit: bool,
-    /// The settings file could not be used. Nothing should start by itself.
+    /// Locked to one server's TLS key (e.g. baked in before EV signing).
+    pub pinned: Option<(Option<String>, Pin)>,
+    /// Allowed target hostnames (lowercase, without port); empty means unrestricted.
+    pub locked_hosts: Vec<String>,
+    /// Started with a pre-packaged credential or ticket rather than an empty window.
+    pub preconfigured: bool,
+    /// The settings could not be used. Nothing should start by itself.
     pub problem: Option<String>,
 }
 
@@ -33,32 +54,147 @@ fn filled(value: Option<String>) -> Option<String> {
     value.filter(|text| !text.trim().is_empty())
 }
 
-/// The command line wins, then the environment, then the file.
+/// The command line wins, then the environment, then the file, then the binary slot.
 pub fn resolve(cli: Options, env: Options, file: Options) -> Launch {
-    let code = filled(cli.code).or(filled(env.code)).or(filled(file.code));
+    resolve_all(cli, env, file, Embedded::default(), None)
+}
+
+pub fn resolve_all(
+    cli: Options,
+    env: Options,
+    file: Options,
+    embedded: Embedded,
+    path_ticket: Option<ParsedTicket>,
+) -> Launch {
+    let pinned = match embedded.pinned() {
+        Ok(pinned) => pinned,
+        Err(problem) => {
+            return Launch {
+                problem: Some(problem),
+                ..Launch::default()
+            };
+        }
+    };
+    let locked_hosts = embedded.locked_hosts();
+    let embedded_code = filled(embedded.code);
+    let file_code = filled(file.code);
+    let code = filled(cli.code)
+        .or(filled(env.code))
+        .or(file_code.clone())
+        .or(embedded_code.clone());
     let cli_key = filled(cli.ssh_pubkey);
     let file_key = filled(file.ssh_pubkey);
+    let embedded_key = filled(embedded.ssh_pubkey);
     // A key handed over this way means a package made for remote support, which
     // must not depend on a virtual NIC. `VARCO_SSH_PUBKEY` predates that and keeps
     // the meaning it always had.
-    let default_ssh_only = cli_key.is_some() || file_key.is_some();
+    let default_ssh_only = cli_key.is_some() || file_key.is_some() || embedded_key.is_some();
+    let server = filled(cli.server)
+        .or(filled(env.server))
+        .or(filled(file.server))
+        .or(filled(embedded.server));
+    let port = cli.port.or(env.port).or(file.port).or(embedded.port);
+    let ssh_only_explicit = cli.ssh_only.is_some()
+        || env.ssh_only.is_some()
+        || file.ssh_only.is_some()
+        || embedded.ssh_only.is_some();
+
+    let mut problem = None;
+    let ticket = if code.is_none() {
+        match path_ticket {
+            Some(parsed) => match resolve_parsed_ticket(
+                parsed,
+                pinned.as_ref(),
+                &locked_hosts,
+                server.as_deref(),
+                port,
+            ) {
+                Ok(resolved) => Some(resolved),
+                Err(message) => {
+                    problem = Some(message);
+                    None
+                }
+            },
+            None => None,
+        }
+    } else {
+        None
+    };
+
+    let preconfigured = code.is_some() || ticket.is_some();
     Launch {
         code,
-        server: filled(cli.server)
-            .or(filled(env.server))
-            .or(filled(file.server)),
-        port: cli.port.or(env.port).or(file.port),
-        ssh_pubkey: cli_key.or(filled(env.ssh_pubkey)).or(file_key),
+        ticket,
+        server,
+        port,
+        ssh_pubkey: cli_key
+            .or(filled(env.ssh_pubkey))
+            .or(file_key)
+            .or(embedded_key),
         ssh_only: cli
             .ssh_only
             .or(env.ssh_only)
             .or(file.ssh_only)
+            .or(embedded.ssh_only)
             .unwrap_or(default_ssh_only),
-        ssh_only_explicit: cli.ssh_only.is_some()
-            || env.ssh_only.is_some()
-            || file.ssh_only.is_some(),
-        problem: None,
+        ssh_only_explicit,
+        pinned,
+        locked_hosts,
+        preconfigured,
+        problem,
     }
+}
+
+fn check_host_lock(server: &str, locked_hosts: &[String]) -> Result<(), String> {
+    if embed::host_matches_lock(server, locked_hosts) {
+        Ok(())
+    } else {
+        Err(format!("此客户端仅限连接 {}", locked_hosts.join(" / ")))
+    }
+}
+
+fn resolve_parsed_ticket(
+    parsed: ParsedTicket,
+    pinned: Option<&(Option<String>, Pin)>,
+    locked_hosts: &[String],
+    server_override: Option<&str>,
+    port_override: Option<u16>,
+) -> Result<ResolvedTicket, String> {
+    let (ticket, base_server, pin) = match parsed {
+        ParsedTicket::Full {
+            ticket,
+            server,
+            pin,
+        } => {
+            if let Some((_, expected_pin)) = pinned {
+                if &pin != expected_pin {
+                    return Err("此客户端仅限连接绑定的技术支持服务器".to_owned());
+                }
+            }
+            (ticket, server, pin)
+        }
+        ParsedTicket::Pinned { ticket } => {
+            let Some((Some(default_server), pin)) = pinned else {
+                return Err("此协助程序缺少绑定的服务器配置".to_owned());
+            };
+            (ticket, default_server.clone(), *pin)
+        }
+    };
+    let dummy = Credential {
+        server: base_server,
+        pin,
+        secret: [0; 32],
+        ssh_pubkey: None,
+    };
+    let adjusted = dummy
+        .with_address(server_override, port_override)
+        .map_err(|_| "服务端地址或端口无效".to_owned())?;
+    check_host_lock(&adjusted.server, locked_hosts)?;
+    Ok(ResolvedTicket {
+        ticket,
+        server: adjusted.server,
+        pin,
+    })
 }
 
 /// `tool.exe` and `tool` both read `tool.toml`. Only `.exe` is removed: released
@@ -94,17 +230,23 @@ fn read_file(path: &Path) -> Result<Options, String> {
 /// A broken file is reported instead of being ignored, because ignoring it would
 /// start the program in a different mode from the one its author wrote down.
 pub fn load(cli: Options, env: Options) -> Launch {
-    let path = std::env::current_exe()
-        .ok()
-        .and_then(|exe| config_path_for(&exe));
-    let (file, problem) = match path.map(|path| read_file(&path)) {
+    let exe = std::env::current_exe().ok();
+    let path = exe.as_deref().and_then(config_path_for);
+    let (file, file_problem) = match path.map(|path| read_file(&path)) {
         Some(Ok(file)) => (file, None),
         Some(Err(problem)) => (Options::default(), Some(problem)),
         None => (Options::default(), None),
     };
+    let (embedded, embed_problem) = match embed::read_embedded() {
+        Ok(Some(embedded)) => (embedded, None),
+        Ok(None) => (Embedded::default(), None),
+        Err(problem) => (Embedded::default(), Some(problem)),
+    };
+    let path_ticket = exe.as_deref().and_then(embed::extract_ticket_from_path);
+    let resolved = resolve_all(cli, env, file, embedded, path_ticket);
     Launch {
-        problem,
-        ..resolve(cli, env, file)
+        problem: file_problem.or(embed_problem).or(resolved.problem),
+        ..resolved
     }
 }
 
@@ -114,16 +256,53 @@ impl Launch {
     pub fn credential(&self, code: &str) -> Result<Credential, String> {
         let credential =
             Credential::parse(code).map_err(|_| FailReason::BadCredential.to_string())?;
+        if let Some((_, expected_pin)) = &self.pinned {
+            if &credential.pin != expected_pin {
+                return Err("此客户端仅限连接绑定的技术支持服务器".to_owned());
+            }
+        }
         let same_code = self
             .code
             .as_deref()
             .is_none_or(|configured| configured.trim() == code.trim());
-        if !same_code {
-            return Ok(credential);
+        let resolved = if !same_code {
+            credential
+        } else {
+            credential
+                .with_address(self.server.as_deref(), self.port)
+                .map_err(|_| "服务端地址或端口无效".to_owned())?
+        };
+        check_host_lock(&resolved.server, &self.locked_hosts)?;
+        Ok(resolved)
+    }
+
+    /// Parses either a `varco://` Code or a `varco-assist-...` ticket string.
+    pub fn target(&self, input: &str) -> Result<Target, String> {
+        let trimmed = input.trim();
+        if trimmed.starts_with("varco://") {
+            return self.credential(trimmed).map(Target::Direct);
         }
-        credential
-            .with_address(self.server.as_deref(), self.port)
-            .map_err(|_| "服务端地址或端口无效".to_owned())
+        if let Ok(parsed) = embed::parse_ticket_token(trimmed) {
+            return resolve_parsed_ticket(
+                parsed,
+                self.pinned.as_ref(),
+                &self.locked_hosts,
+                self.server.as_deref(),
+                self.port,
+            )
+            .map(Target::Ticket);
+        }
+        if let Some(parsed) = embed::extract_ticket_from_name(trimmed) {
+            return resolve_parsed_ticket(
+                parsed,
+                self.pinned.as_ref(),
+                &self.locked_hosts,
+                self.server.as_deref(),
+                self.port,
+            )
+            .map(Target::Ticket);
+        }
+        Err(FailReason::BadCredential.to_string())
     }
 
     /// Who may log in once this Code is used: a key given to the program directly
@@ -377,5 +556,73 @@ mod tests {
             ..Launch::default()
         };
         assert!(launch.credential(&sample_code()).is_err());
+    }
+
+    #[test]
+    fn file_beats_embedded_and_pinned_server_enforces_pin() {
+        let embedded = Embedded {
+            code: Some("embedded_code".into()),
+            pinned_pin: Some(embed::encode_pin(&[7; 32])),
+            pinned_server: Some("vpn.example.com:8443".into()),
+            ..Embedded::default()
+        };
+        let launch = resolve_all(none(), none(), with_code(&sample_code()), embedded, None);
+        assert_eq!(launch.code.as_deref(), Some(sample_code().as_str()));
+        assert!(launch.credential(&sample_code()).is_ok());
+
+        let wrong_pin = Credential {
+            server: "evil.example.com:8443".into(),
+            pin: [1; 32],
+            secret: [9; 32],
+            ssh_pubkey: None,
+        }
+        .encode();
+        assert!(launch.credential(&wrong_pin).is_err());
+    }
+
+    #[test]
+    fn ticket_from_filename_resolves_against_pinned_server() {
+        let embedded = Embedded {
+            pinned_pin: Some(embed::encode_pin(&[7; 32])),
+            pinned_server: Some("vpn.example.com:8443".into()),
+            ..Embedded::default()
+        };
+        let parsed = ParsedTicket::Pinned { ticket: [3; 16] };
+        let launch = resolve_all(none(), none(), none(), embedded, Some(parsed));
+        let ticket = launch.ticket.unwrap();
+        assert_eq!(ticket.server, "vpn.example.com:8443");
+        assert_eq!(ticket.pin, [7; 32]);
+        assert!(launch.preconfigured);
+    }
+
+    #[test]
+    fn locked_host_allows_matching_domain_and_refuses_others() {
+        let embedded = Embedded {
+            locked_host: Some("code.example.com".into()),
+            ..Embedded::default()
+        };
+        let launch = resolve_all(none(), none(), none(), embedded.clone(), None);
+        assert!(launch.credential(&sample_code()).is_ok());
+
+        let other_host = Credential {
+            server: "other.example.com:8443".into(),
+            pin: [7; 32],
+            secret: [9; 32],
+            ssh_pubkey: None,
+        }
+        .encode();
+        assert!(launch.credential(&other_host).is_err());
+
+        let escaped = resolve_all(
+            Options {
+                server: Some("evil.example.com".into()),
+                ..none()
+            },
+            none(),
+            none(),
+            embedded,
+            None,
+        );
+        assert!(escaped.credential(&sample_code()).is_err());
     }
 }

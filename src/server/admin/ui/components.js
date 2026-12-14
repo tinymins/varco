@@ -594,7 +594,7 @@ async function copyText(text, node) {
 }
 
 // Says what happened on the button itself: a toast would sit behind an open dialog.
-function secretRow({ label, hint, secret }) {
+function secretRow({ label, hint, secret, actions }) {
   const text = el("code", { class: "secret-text mono" }, secret);
   let timer;
   const copy = button("复制", { size: "sm", icon: "copy", onclick: async () => {
@@ -606,6 +606,6 @@ function secretRow({ label, hint, secret }) {
   return el("div", { class: "secret-row" },
     el("div", { class: "secret-head" },
       el("div", { class: "secret-label" }, el("strong", {}, label), hint && el("span", { class: "secret-hint mono" }, hint)),
-      copy),
+      el("div", { class: "secret-actions" }, actions, copy)),
     text);
 }
