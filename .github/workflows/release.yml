@@ -24,7 +24,7 @@ jobs:
       - uses: actions/checkout@v4
       - run: rustup update stable; rustup default stable; rustup target add ${{ matrix.target }}
       - run: cargo build --locked --release --features gui --target ${{ matrix.target }}
-      - name: Verify the Windows runtime is statically linked
+      - name: Verify Windows runtime and API imports
         shell: bash
         run: |
           llvm-readobj --coff-imports target/${{ matrix.target }}/release/varco.exe | awk '
@@ -35,6 +35,10 @@ jobs:
                 print "::error::Unexpected runtime dependency " $2
                 failed = 1
               }
+            }
+            $1 == "Symbol:" && $2 == "SystemParametersInfoForDpi" {
+              print "::error::Unsupported Windows API import " $2
+              failed = 1
             }
             END { exit (!found || failed) }
           '
