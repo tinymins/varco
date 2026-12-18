@@ -24,6 +24,20 @@ jobs:
       - uses: actions/checkout@v4
       - run: rustup update stable; rustup default stable; rustup target add ${{ matrix.target }}
       - run: cargo build --locked --release --features gui --target ${{ matrix.target }}
+      - name: Verify the Windows runtime is statically linked
+        shell: bash
+        run: |
+          llvm-readobj --coff-imports target/${{ matrix.target }}/release/varco.exe | awk '
+            $1 == "Name:" {
+              print $2
+              found = 1
+              if (tolower($2) ~ /^(vcruntime|msvcp|msvcr|concrt|ucrtbase|api-ms-win-crt-)/) {
+                print "::error::Unexpected runtime dependency " $2
+                failed = 1
+              }
+            }
+            END { exit (!found || failed) }
+          '
       - run: Copy-Item target/${{ matrix.target }}/release/varco.exe varco-windows-${{ matrix.arch }}.exe
       - uses: actions/upload-artifact@v4
         with:
