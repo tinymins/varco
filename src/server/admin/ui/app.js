@@ -468,17 +468,18 @@ function limitText(code) {
   return parts.join("，") || "永久";
 }
 
-function assistActionsFor(codeSecret, ticket, clients) {
+function packageActionsFor({ code, ticket }, clients, hasSshKey) {
   const linkHolder = el("span", { hidden: true });
   let timer;
-  const copyLink = button("复制下载链接", {
+  const copyLabel = hasSshKey ? "复制协助链接" : "复制入网链接";
+  const copyLink = button(copyLabel, {
     size: "sm",
     onclick: async () => {
       let resolved = ticket;
       if (!resolved) {
         try {
           setBusy(copyLink, true);
-          resolved = (await api("POST", "downloads/prepare", { code: codeSecret })).ticket;
+          resolved = (await api("POST", "downloads/prepare", { code })).ticket;
         } catch (error) {
           toast(error.message, "error");
           return;
@@ -491,21 +492,21 @@ function assistActionsFor(codeSecret, ticket, clients) {
       const ok = await copyText(linkUrl, linkHolder);
       copyLink.lastChild.textContent = ok ? "链接已复制" : "复制失败";
       clearTimeout(timer);
-      timer = setTimeout(() => { copyLink.lastChild.textContent = "复制下载链接"; }, 2000);
+      timer = setTimeout(() => { copyLink.lastChild.textContent = copyLabel; }, 2000);
     },
   });
   if (!clients.length) return [linkHolder, copyLink];
 
-  const trigger = button("下载协助包", { size: "sm", icon: "chevron" });
+  const trigger = button(hasSshKey ? "下载协助包" : "下载入网包", { size: "sm", icon: "chevron" });
   dropdownMenu(trigger, [{
-    title: "选择客户系统（内置此凭证）",
+    title: hasSshKey ? "选择客户系统（含 SSH 公钥）" : "选择客户系统（仅入网）",
     items: clients.map((c) => ({
       label: c.platform + " · " + c.arch,
       hint: bytes(c.size),
       onselect: async () => {
         try {
           setBusy(trigger, true);
-          const payload = ticket ? { ticket } : { code: codeSecret };
+          const payload = ticket ? { ticket } : { code };
           const prepared = await api("POST", "downloads/prepare", payload);
           const link = el("a", {
             href: rootHref("downloads/assist/" + encodeURIComponent(prepared.ticket) + "/" + encodeURIComponent(c.file)),
@@ -538,18 +539,18 @@ async function showCodeCopies(id) {
       ...[
         secretRow({
           label: "默认 Code",
-          hint: "只入网",
+          hint: "只入网，不开启 SSH",
           secret: shown.code,
-          actions: assistActionsFor(shown.code, shown.ticket, clients),
+          actions: packageActionsFor(shown, clients, false),
         }),
         copies.keyed.length
-          ? el("p", { class: "muted" }, "发给客户“下载链接”或“协助包”后，对方打开即可自动建立一对一诊断连接，无需手动填写配置。")
+          ? el("p", { class: "muted" }, "需要远程协助时，选择下方对应的 SSH 公钥，将协助链接或协助包发给客户。")
           : el("p", { class: "muted" }, "在“我的账号设置”里添加 SSH 公钥后，这里会多出对应的快速援助包与联合 Code。"),
         ...shown.keyed.map((key) => secretRow({
           label: "快速援助：" + key.name,
           hint: key.fingerprint,
           secret: key.code,
-          actions: assistActionsFor(key.code, key.ticket, clients),
+          actions: packageActionsFor(key, clients, true),
         })),
       ]);
     if (!copies.ip) return;
@@ -558,7 +559,7 @@ async function showCodeCopies(id) {
       button("IP " + copies.ip.address, { id: "address-ip", size: "sm", variant: useIp ? "primary" : undefined, onclick: () => draw(true) }));
   };
   draw(false);
-  sheet({ title: "复制 Code 与分发协助包" },
+  sheet({ title: "复制 Code 与分发入网包、协助包" },
     copies.ip && [modes, el("p", { class: "muted" }, "对方 DNS 有故障时发 IP 版。服务器换 IP 后，IP 版 Code 会连不上。")],
     copies.ip_error && notice(copies.ip_error, "warn"),
     rows);

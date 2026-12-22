@@ -1,7 +1,7 @@
 "use strict";
 // The public download page: every client this server carries, with the one for this
 // computer up front. When opened with `?id=<ticket>` (or legacy `#varco://…`), serves
-// pre-configured quick-support packages using short revocable ticket IDs.
+// pre-configured network or support packages using short revocable ticket IDs.
 
 const ROWS = [
   { os: "windows", name: "Windows", note: "双击运行，同意系统授权即可连接" },
@@ -50,17 +50,17 @@ function hrefFor(client, assistTicket) {
   return "downloads/" + client.file;
 }
 
-function suggestion(client, row, assistTicket) {
-  const label = assistTicket
-    ? "下载 " + row.name + " 协助程序（" + client.arch + "）"
+function suggestion(client, row, prepared) {
+  const label = prepared
+    ? "下载 " + row.name + (prepared.has_ssh_pubkey ? " 协助程序（" : " 入网包（") + client.arch + "）"
     : "下载 " + row.name + (row.os === "linux" ? "版（" : " 版（") + client.arch + "）";
   // Omit `download="<name>"` in assist mode so the browser always uses the server's
   // Content-Disposition filename (critical for signed `varco-assist-<ticket>.exe`).
   const attrs = {
     class: "btn btn-primary dl-main",
     id: "dl-main",
-    href: hrefFor(client, assistTicket),
-    download: assistTicket ? undefined : client.file,
+    href: hrefFor(client, prepared?.ticket),
+    download: prepared ? undefined : client.file,
   };
   return el("div", { class: "dl-suggest" },
     el("a", attrs, label),
@@ -88,38 +88,39 @@ function matrix(clients, os, cpu, assistTicket) {
         el("span", { class: "muted dl-note" }, row.note))));
 }
 
-function draw(catalog, os, cpu, assist) {
+function draw(catalog, os, cpu, prepared) {
   const { site, version, clients } = catalog;
   const best = clients.find((c) => c.os === os && c.cpu === cpu);
   const row = ROWS.find((r) => r.os === os);
-  const isAssist = Boolean(assist);
 
-  if (assist?.error) {
+  if (prepared?.error) {
     document.getElementById("root").replaceChildren(el("div", { class: "dl-page" },
       el("header", { class: "dl-top" }, el("span", { class: "dl-home" }, logo())),
       el("section", { class: "dl-hero" },
-        el("h1", {}, "远程协助链接不可用"),
-        el("p", { class: "notice notice-warn" }, assist.error))));
+        el("h1", {}, "下载链接不可用"),
+        el("p", { class: "notice notice-warn" }, prepared.error))));
     return;
   }
 
-  const ticket = assist?.ticket ?? null;
+  const ticket = prepared?.ticket;
+  const title = prepared?.has_ssh_pubkey ? "下载远程协助程序" : "下载入网包";
+  const description = prepared?.has_ssh_pubkey
+    ? "打开后将自动入网并开启 SSH，允许持有对应私钥的工程师远程连接这台电脑。"
+    : "打开后将自动入网，无需填写 Code，不会自动开启 SSH。";
   document.getElementById("root").replaceChildren(el("div", { class: "dl-page" },
     el("header", { class: "dl-top" },
-      isAssist ? el("span", { class: "dl-home" }, logo()) : el("a", { href: "./", class: "dl-home" }, logo()),
-      !isAssist && el("a", { href: "./", class: "muted" }, "管理后台 →")),
+      ticket ? el("span", { class: "dl-home" }, logo()) : el("a", { href: "./", class: "dl-home" }, logo()),
+      !ticket && el("a", { href: "./", class: "muted" }, "管理后台 →")),
     el("section", { class: "dl-hero" },
-      el("h1", {}, isAssist ? "下载远程协助程序" : "下载 varco 客户端"),
-      el("p", { class: "muted" }, isAssist
-        ? "无需安装，下载后直接打开即可进入一对一问题调试，无需填写任何配置。"
-        : "一个文件，不用安装。打开后粘贴管理员发来的 Code 就能入网。"),
-      best && suggestion(best, row, ticket)),
+      el("h1", {}, ticket ? title : "下载 varco 客户端"),
+      el("p", { class: "muted" }, ticket ? description : "一个文件，不用安装。打开后粘贴管理员发来的 Code 就能入网。"),
+      best && suggestion(best, row, prepared)),
     clients.length
       ? el("section", {},
-        el("h2", { class: "dl-title" }, isAssist ? "其他系统版本" : "全部版本", el("span", { class: "muted" }, "版本 " + version)),
+        el("h2", { class: "dl-title" }, ticket ? "其他系统版本" : "全部版本", el("span", { class: "muted" }, "版本 " + version)),
         matrix(clients, os, cpu, ticket))
-      : el("p", { class: "notice notice-warn" }, "这台服务端尚未放入客户端文件，请联系工程师直接发送协助程序。"),
-    !isAssist && el("p", { class: "dl-more" },
+      : el("p", { class: "notice notice-warn" }, "这台服务端尚未放入客户端文件，请联系管理员。"),
+    !ticket && el("p", { class: "dl-more" },
       el("a", { href: site, target: "_blank", rel: "noopener noreferrer" }, "官网和使用说明 ↗"))));
 }
 
@@ -131,7 +132,7 @@ async function prepareAssist(payload) {
   });
   const body = await response.json().catch(() => ({}));
   if (!response.ok) return { error: body.error || ("请求失败（" + response.status + "）") };
-  return { ticket: body.ticket };
+  return body;
 }
 
 async function start() {

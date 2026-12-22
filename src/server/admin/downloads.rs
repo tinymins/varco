@@ -169,19 +169,18 @@ pub struct PrepareAssist {
 #[derive(Serialize)]
 pub struct PreparedAssist {
     ticket: String,
+    has_ssh_pubkey: bool,
 }
 
 fn map_ticket_admit_error(err: AdmitError) -> ApiError {
     match err {
-        AdmitError::Reject(RejectReason::CodeUsed) => ApiError::new(
-            StatusCode::GONE,
-            "本次协助凭证已被使用，请联系工程师获取新的协助程序",
-        ),
-        AdmitError::Reject(RejectReason::CodeExpired) => ApiError::new(
-            StatusCode::GONE,
-            "本次协助凭证已过期，请联系工程师获取新的协助程序",
-        ),
-        AdmitError::Reject(_) => ApiError::new(StatusCode::FORBIDDEN, "本次协助凭证不可用"),
+        AdmitError::Reject(RejectReason::CodeUsed) => {
+            ApiError::new(StatusCode::GONE, "此凭证已被使用，请联系管理员获取新链接")
+        }
+        AdmitError::Reject(RejectReason::CodeExpired) => {
+            ApiError::new(StatusCode::GONE, "此凭证已过期，请联系管理员获取新链接")
+        }
+        AdmitError::Reject(_) => ApiError::new(StatusCode::FORBIDDEN, "此凭证不可用"),
         AdmitError::Db(detail) => internal(detail),
     }
 }
@@ -203,7 +202,7 @@ pub async fn prepare_assist(
             .decode(raw_ticket)
             .ok()
             .and_then(|raw| raw.try_into().ok())
-            .ok_or_else(|| ApiError::bad_request("协助链接格式不正确，请检查链接是否完整"))?;
+            .ok_or_else(|| ApiError::bad_request("下载链接格式不正确，请检查链接是否完整"))?;
         let record = console
             .store()
             .redeem_assist_ticket(&ticket_id, unix_now())
@@ -211,7 +210,7 @@ pub async fn prepare_assist(
             .ok_or_else(|| {
                 ApiError::new(
                     StatusCode::NOT_FOUND,
-                    "本次协助已结束或链接已失效，请联系工程师获取新的链接",
+                    "下载链接已失效，请联系管理员获取新链接",
                 )
             })?;
         if record.server_override.is_none()
@@ -224,6 +223,7 @@ pub async fn prepare_assist(
         }
         return Ok(Json(PreparedAssist {
             ticket: B64.encode(ticket_id),
+            has_ssh_pubkey: record.ssh_pubkey.is_some(),
         }));
     }
 
@@ -233,12 +233,12 @@ pub async fn prepare_assist(
         .map(str::trim)
         .filter(|s| !s.is_empty())
     else {
-        return Err(ApiError::bad_request("请提供协助凭证或票据"));
+        return Err(ApiError::bad_request("请提供凭证或票据"));
     };
     let cred = Credential::parse(raw_code)
-        .map_err(|_| ApiError::bad_request("协助凭证格式不正确，请检查链接是否完整"))?;
+        .map_err(|_| ApiError::bad_request("凭证格式不正确，请检查链接是否完整"))?;
     if cred.pin != console.pin {
-        return Err(ApiError::bad_request("此协助凭证不属于当前服务器"));
+        return Err(ApiError::bad_request("此凭证不属于当前服务器"));
     }
     let default_addr = console
         .store()
@@ -258,11 +258,12 @@ pub async fn prepare_assist(
         .ok_or_else(|| {
             ApiError::new(
                 StatusCode::NOT_FOUND,
-                "本次协助已结束或链接已失效，请联系工程师获取新的链接",
+                "下载链接已失效，请联系管理员获取新链接",
             )
         })?;
     Ok(Json(PreparedAssist {
         ticket: B64.encode(ticket),
+        has_ssh_pubkey: ssh_pubkey.is_some(),
     }))
 }
 
@@ -280,7 +281,7 @@ pub async fn download_assist(
         .decode(ticket_b64.trim())
         .ok()
         .and_then(|raw| raw.try_into().ok())
-        .ok_or_else(|| ApiError::bad_request("协助票据格式不正确"))?;
+        .ok_or_else(|| ApiError::bad_request("下载票据格式不正确"))?;
 
     let record = console
         .store()
@@ -289,7 +290,7 @@ pub async fn download_assist(
         .ok_or_else(|| {
             ApiError::new(
                 StatusCode::NOT_FOUND,
-                "本次协助已结束或链接已失效，请联系工程师获取新的链接",
+                "下载链接已失效，请联系管理员获取新链接",
             )
         })?;
 
