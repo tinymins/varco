@@ -511,13 +511,26 @@ function stat(label, value, unit) {
 const badge = (text, tone = "neutral") => el("span", { class: "badge badge-" + tone }, text);
 const notice = (text, tone) => el("p", { class: "notice notice-" + tone }, text);
 
-// items: [key, label, { end }]; `end` sets a tab apart at the far side.
+// items: [key, label, { end, href }]; `end` sets a tab apart at the far side.
 function tabs(items, active, onchange) {
-  return el("nav", { class: "tabs" }, items.map(([key, label, { end } = {}]) => el("button", {
-    type: "button", class: cx("tab", end && "tab-end", key === active && "is-active"), "data-tab": key,
-    "aria-current": key === active ? "page" : null,
-    onclick: () => onchange(key),
-  }, label)));
+  return el("nav", { class: "tabs" }, items.map(([key, label, { end, href } = {}]) =>
+    href
+      ? el("a", {
+        href,
+        class: cx("tab", end && "tab-end", key === active && "is-active"),
+        "data-tab": key,
+        "aria-current": key === active ? "page" : null,
+        onclick: (event) => {
+          if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+          event.preventDefault();
+          onchange(key);
+        },
+      }, label)
+      : el("button", {
+        type: "button", class: cx("tab", end && "tab-end", key === active && "is-active"), "data-tab": key,
+        "aria-current": key === active ? "page" : null,
+        onclick: () => onchange(key),
+      }, label)));
 }
 
 // ---- Tables ----
@@ -553,7 +566,7 @@ function searchBox(value, oninput) {
 }
 
 // state ({ q, offset }) belongs to the caller, so the list keeps its place across redraws.
-function pagedList(state, load, render) {
+function pagedList(state, load, render, onchange) {
   const body = el("div", {});
   const pager = el("div", { class: "pager" });
   async function draw() {
@@ -562,9 +575,17 @@ function pagedList(state, load, render) {
       const page = await load(query.toString());
       body.replaceChildren(render(page.items));
       pager.replaceChildren(...(page.total > PAGE ? [
-        button("上一页", { size: "sm", disabled: state.offset === 0, onclick: () => { state.offset = Math.max(0, state.offset - PAGE); return draw(); } }),
+        button("上一页", { size: "sm", disabled: state.offset === 0, onclick: () => {
+          state.offset = Math.max(0, state.offset - PAGE);
+          onchange?.(state);
+          return draw();
+        } }),
         el("span", {}, (state.offset + 1) + "–" + Math.min(state.offset + PAGE, page.total) + " / " + page.total),
-        button("下一页", { size: "sm", disabled: state.offset + PAGE >= page.total, onclick: () => { state.offset += PAGE; return draw(); } }),
+        button("下一页", { size: "sm", disabled: state.offset + PAGE >= page.total, onclick: () => {
+          state.offset += PAGE;
+          onchange?.(state);
+          return draw();
+        } }),
       ] : []));
     } catch (error) {
       toast(error.message, "error");
@@ -573,6 +594,7 @@ function pagedList(state, load, render) {
   const search = searchBox(state.q, (event) => {
     state.q = event.target.value;
     state.offset = 0;
+    onchange?.(state);
     clearTimeout(state.timer);
     state.timer = setTimeout(draw, 250);
   });

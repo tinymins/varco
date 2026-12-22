@@ -500,6 +500,107 @@ async fn security_headers(request: Request, next: Next) -> Response {
     response
 }
 
+const WORKSPACE_TABS: &[&str] = &[
+    "members",
+    "codes",
+    "bans",
+    "connections",
+    "audit",
+    "tokens",
+    "admins",
+    "downloads",
+    "me",
+];
+
+const SYSTEM_TABS: &[&str] = &[
+    "workspaces",
+    "users",
+    "bans",
+    "sbans",
+    "audit",
+    "saudit",
+    "tokens",
+    "stokens",
+    "settings",
+    "downloads",
+    "me",
+];
+
+fn render_console_html(path: &str) -> Html<String> {
+    let depth = path.trim_start_matches('/').matches('/').count();
+    let raw = include_str!("ui/index.html");
+    if depth == 0 {
+        return Html(raw.to_owned());
+    }
+    let up = "../".repeat(depth);
+    Html(
+        raw.replace("href=\"style.css\"", &format!("href=\"{up}style.css\""))
+            .replace(
+                "src=\"components.js\"",
+                &format!("src=\"{up}components.js\""),
+            )
+            .replace("src=\"app.js\"", &format!("src=\"{up}app.js\"")),
+    )
+}
+
+fn is_valid_workspace_id(ws: &str) -> bool {
+    ws.parse::<WorkspaceId>().is_ok_and(|id| id > 0)
+}
+
+fn is_console_route(path: &str) -> bool {
+    match path.trim_matches('/') {
+        "" | "me" | "system" => true,
+        trimmed => match trimmed.split('/').collect::<Vec<_>>().as_slice() {
+            ["system", tab] => SYSTEM_TABS.contains(tab),
+            ["w", ws] => is_valid_workspace_id(ws),
+            ["w", ws, tab] => is_valid_workspace_id(ws) && WORKSPACE_TABS.contains(tab),
+            _ => false,
+        },
+    }
+}
+
+async fn console_root(uri: axum::http::Uri) -> Html<String> {
+    render_console_html(uri.path())
+}
+
+async fn console_system_tab(
+    Path(tab): Path<String>,
+    uri: axum::http::Uri,
+) -> ApiResult<Html<String>> {
+    if !SYSTEM_TABS.contains(&tab.as_str()) {
+        return Err(ApiError::not_found());
+    }
+    Ok(render_console_html(uri.path()))
+}
+
+async fn console_workspace(
+    Path(ws): Path<String>,
+    uri: axum::http::Uri,
+) -> ApiResult<Html<String>> {
+    if !is_valid_workspace_id(&ws) {
+        return Err(ApiError::not_found());
+    }
+    Ok(render_console_html(uri.path()))
+}
+
+async fn console_workspace_tab(
+    Path((ws, tab)): Path<(String, String)>,
+    uri: axum::http::Uri,
+) -> ApiResult<Html<String>> {
+    if !is_valid_workspace_id(&ws) || !WORKSPACE_TABS.contains(&tab.as_str()) {
+        return Err(ApiError::not_found());
+    }
+    Ok(render_console_html(uri.path()))
+}
+
+async fn console_trailing_slash(uri: axum::http::Uri) -> Result<Html<String>, StatusCode> {
+    let path = uri.path();
+    if path.ends_with('/') && is_console_route(path) {
+        return Ok(render_console_html(path));
+    }
+    Err(StatusCode::NOT_FOUND)
+}
+
 async fn script() -> impl IntoResponse {
     (
         [(CONTENT_TYPE, "text/javascript; charset=utf-8")],
@@ -533,7 +634,12 @@ pub fn router(console: Arc<Console>) -> Router {
     use system as s;
     use workspace as w;
     Router::new()
-        .route("/", get(|| async { Html(include_str!("ui/index.html")) }))
+        .route("/", get(console_root))
+        .route("/me", get(console_root))
+        .route("/system", get(console_root))
+        .route("/system/{tab}", get(console_system_tab))
+        .route("/w/{ws}", get(console_workspace))
+        .route("/w/{ws}/{tab}", get(console_workspace_tab))
         .route("/app.js", get(script))
         .route("/components.js", get(components))
         .route("/style.css", get(stylesheet))
@@ -628,6 +734,7 @@ pub fn router(console: Arc<Console>) -> Router {
             "/api/w/{ws}/admins/{user}/password",
             post(w::reset_admin_password),
         )
+        .fallback(get(console_trailing_slash))
         .layer(from_fn(require_json_for_writes))
         .layer(from_fn(security_headers))
         .with_state(console)

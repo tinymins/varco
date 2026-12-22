@@ -163,6 +163,11 @@ enum Needs {
 /// changes nothing; bodies are empty for the same reason.
 const ROUTES: &[(&str, &str, Needs)] = &[
     ("GET", "/", Needs::Nothing),
+    ("GET", "/me", Needs::Nothing),
+    ("GET", "/system", Needs::Nothing),
+    ("GET", "/system/{tab}", Needs::Nothing),
+    ("GET", "/w/{ws}", Needs::Nothing),
+    ("GET", "/w/{ws}/{tab}", Needs::Nothing),
     ("GET", "/app.js", Needs::Nothing),
     ("GET", "/components.js", Needs::Nothing),
     ("GET", "/style.css", Needs::Nothing),
@@ -328,6 +333,7 @@ async fn the_permission_matrix_holds() {
             let uri = path
                 .replace("/api/workspaces/{ws}", "/api/workspaces/999999")
                 .replace("{ws}", &h.a.to_string())
+                .replace("{tab}", "bans")
                 .replace("{id}", "no-such-id")
                 .replace("{client}", "no-such-client")
                 .replace("{file}", "no-such-file")
@@ -786,6 +792,74 @@ async fn pages_have_protective_headers_and_no_inline_allowance() {
         assert!(
             !page.contains("<script>") && !page.contains("<style>") && !page.contains(" style=")
         );
+    }
+}
+
+#[tokio::test]
+async fn console_routes_serve_html_with_depth_matched_assets_and_reject_unknown_paths() {
+    let h = harness("spa-routes");
+    for (path, prefix) in [
+        ("/", ""),
+        ("/me", ""),
+        ("/system", ""),
+        ("/system/workspaces", "../"),
+        ("/system/users", "../"),
+        ("/system/bans", "../"),
+        ("/system/audit", "../"),
+        ("/system/tokens", "../"),
+        ("/system/settings", "../"),
+        ("/system/downloads", "../"),
+        ("/system/me", "../"),
+        (&format!("/w/{}", h.a), "../"),
+        (&format!("/w/{}/members", h.a), "../../"),
+        (&format!("/w/{}/codes", h.a), "../../"),
+        (&format!("/w/{}/bans", h.a), "../../"),
+        (&format!("/w/{}/connections", h.a), "../../"),
+        (&format!("/w/{}/audit", h.a), "../../"),
+        (&format!("/w/{}/tokens", h.a), "../../"),
+        (&format!("/w/{}/admins", h.a), "../../"),
+        (&format!("/w/{}/downloads", h.a), "../../"),
+        (&format!("/w/{}/me", h.a), "../../"),
+        ("/system/", "../"),
+        ("/system/workspaces/", "../../"),
+        (&format!("/w/{}/codes/", h.a), "../../../"),
+    ] {
+        let (status, headers, body) = h.send(Method::GET, path, &Credential_::None, None).await;
+        assert_eq!(status, StatusCode::OK, "{path}");
+        assert!(
+            headers[CONTENT_TYPE]
+                .to_str()
+                .unwrap()
+                .starts_with("text/html"),
+            "{path}"
+        );
+        let html = body.as_str().unwrap();
+        assert!(
+            html.contains(&format!("href=\"{prefix}style.css\"")),
+            "{path}: {html}"
+        );
+        assert!(
+            html.contains(&format!("src=\"{prefix}components.js\"")),
+            "{path}: {html}"
+        );
+        assert!(
+            html.contains(&format!("src=\"{prefix}app.js\"")),
+            "{path}: {html}"
+        );
+    }
+
+    for invalid in [
+        "/unknown",
+        "/unknown/",
+        "/system/unknown",
+        "/system/unknown/",
+        "/w/0",
+        "/w/-1/codes",
+        "/w/abc/codes",
+        &format!("/w/{}/unknown", h.a),
+    ] {
+        let (status, _, _) = h.send(Method::GET, invalid, &Credential_::None, None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{invalid}");
     }
 }
 

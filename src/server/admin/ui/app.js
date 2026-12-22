@@ -1,6 +1,14 @@
 "use strict";
-// State, API calls and views. Everything on screen is built from components.js.
-// Paths are relative so the page works under a proxy prefix.
+// State, routing, API calls and views. Everything on screen is built from components.js.
+// Asset and API URLs resolve against app.js's own directory so deep routes work both at
+// the domain root and under a reverse-proxy prefix.
+
+const ROOT = new URL(".", document.currentScript?.src ?? location.href);
+const rootUrl = (path = "") => new URL(path, ROOT);
+const rootHref = (path = "") => {
+  const url = rootUrl(path);
+  return url.pathname + url.search + url.hash;
+};
 
 async function api(method, path, body) {
   const options = { method, credentials: "same-origin" };
@@ -8,7 +16,7 @@ async function api(method, path, body) {
     options.headers = { "Content-Type": "application/json" };
     options.body = JSON.stringify(body ?? {});
   }
-  const response = await fetch("api/" + path, options);
+  const response = await fetch(rootHref("api/" + path), options);
   const text = await response.text();
   let data = null;
   try { data = text ? JSON.parse(text) : null; } catch { /* not JSON, handled below */ }
@@ -72,11 +80,17 @@ let me = null;
 let pages = {};
 let current = { scope: null, tab: null };
 let poll = null;
+let drawSeq = 0;
 
 const wsPath = (path = "") => "w/" + current.scope + path;
-const myWorkspace = () => me.workspaces.find((w) => w.id === current.scope);
+const myWorkspace = () => me?.workspaces.find((w) => w.id === current.scope);
 const addButton = (label, id, onclick) => button(label, { id, size: "sm", variant: "primary", onclick });
-const list = (key, load, render) => pagedList(pages[key] ??= { q: "", offset: 0 }, load, render);
+const list = (key, load, render) => pagedList(
+  pages[key] ??= { q: "", offset: 0 },
+  load,
+  render,
+  () => { if (current.tab === key) syncUrl({ replace: true }); },
+);
 
 function show(...nodes) {
   closeOverlays();
@@ -87,6 +101,7 @@ function show(...nodes) {
 
 function showLogin() {
   stopPolling();
+  document.title = "varco 管理后台";
   me = null; pages = {}; current = { scope: null, tab: null };
   const user = input({ autocomplete: "username", required: true });
   const pass = input({ type: "password", autocomplete: "current-password" });
@@ -98,7 +113,7 @@ function showLogin() {
     field("密码", pass),
     formActions(submitButton("登录")));
   const page = authPage("varco 管理后台", null, form);
-  page.append(el("a", { class: "auth-link", href: "downloads" }, "下载客户端"));
+  page.append(el("a", { class: "auth-link", href: rootHref("downloads") }, "下载客户端"));
   show(page);
 }
 
@@ -114,7 +129,7 @@ async function viewDownloadList() {
         platforms.map((platform) => el("div", { class: "download-row" },
           el("strong", {}, platform),
           el("span", { class: "download-links" }, clients.filter((c) => c.platform === platform).map((c) =>
-            el("a", { href: "downloads/" + c.file, download: c.file, title: c.file }, c.arch + " · " + bytes(c.size)))))),
+            el("a", { href: rootHref("downloads/" + c.file), download: c.file, title: c.file }, c.arch + " · " + bytes(c.size)))))),
       ]
       : el("p", { class: "muted" }, "这台服务端没有附带客户端，请到官网下载。"));
 }
@@ -123,6 +138,7 @@ const viewDownloads = async () => card("下载客户端", {}, await viewDownload
 
 function showChangePassword() {
   stopPolling();
+  document.title = "请先修改密码 · varco 管理后台";
   const pass = input({ type: "password", id: "new-password", autocomplete: "new-password" });
   show(authPage("请先修改密码", "这是首次登录或密码刚被重置。密码没有任何限制，由你自己决定。",
     formOf({ id: "password-form" }, async () => {
@@ -136,6 +152,7 @@ function showChangePassword() {
 
 async function showSetup() {
   stopPolling();
+  document.title = "初始化服务 · varco 管理后台";
   const settings = await api("GET", "settings");
   const addr = input({ id: "setup-addr", mono: true, value: settings.public_addr ?? settings.suggested_public_addr, required: true });
   const listen = input({ id: "setup-listen", mono: true, value: settings.relay_listen ?? settings.suggested_relay_listen, required: true });
@@ -151,6 +168,7 @@ async function showSetup() {
 
 async function logout() {
   try { await api("POST", "logout"); } catch (error) { toast(error.message, "error"); }
+  history.replaceState(null, "", rootHref(""));
   showLogin();
 }
 
@@ -165,21 +183,19 @@ async function boot() {
   if (me.setup_needed) {
     try { return await showSetup(); } catch (error) { return toast(error.message, "error"); }
   }
-  const keep = me.workspaces.some((w) => w.id === current.scope) || current.scope === "system";
-  if (!keep) current = { scope: me.workspaces[0]?.id ?? (me.is_super ? "system" : null), tab: null };
-  if (me.is_super && !me.workspaces.length) current = { scope: "system", tab: "workspaces" };
+  applyLocation({ replace: true });
   drawApp();
   startPolling();
 }
 
 async function fetchMe() {
-  const response = await fetch("api/me", { credentials: "same-origin" });
+  const response = await fetch(rootHref("api/me"), { credentials: "same-origin" });
   if (response.status === 401) return null;
   if (!response.ok) throw new Error("请求失败（" + response.status + "）");
   return response.json();
 }
 
-// ---- The console ----
+// ---- Routing and the console ----
 
 const WORKSPACE_TABS = [
   ["members", "在线成员"], ["codes", "Code"], ["bans", "黑名单"], ["connections", "连接历史"],
@@ -189,17 +205,128 @@ const SYSTEM_TABS = [
   ["workspaces", "工作区"], ["users", "账号"], ["sbans", "全局黑名单"], ["saudit", "全局审计"],
   ["stokens", "超管 Token"], ["settings", "服务设置"],
 ];
+const SYSTEM_SLUG_TO_TAB = {
+  workspaces: "workspaces", users: "users",
+  bans: "sbans", sbans: "sbans",
+  audit: "saudit", saudit: "saudit",
+  tokens: "stokens", stokens: "stokens",
+  settings: "settings", downloads: "downloads", me: "me",
+};
+const SYSTEM_TAB_TO_SLUG = {
+  workspaces: "workspaces", users: "users",
+  sbans: "bans", saudit: "audit", stokens: "tokens",
+  settings: "settings", downloads: "downloads", me: "me",
+};
+const WORKSPACE_TAB_KEYS = new Set([...WORKSPACE_TABS.map(([key]) => key), "downloads", "me"]);
+const PAGED_TABS = new Set(["codes", "bans", "connections", "audit", "sbans", "saudit"]);
 
-function tabsFor() {
-  if (current.scope === "system") return SYSTEM_TABS;
-  const standing = myWorkspace()?.standing;
-  return WORKSPACE_TABS.filter(([key]) => key !== "admins" || standing !== "admin");
+function tabsFor(scope = current.scope) {
+  if (scope === "system") return SYSTEM_TABS;
+  const ws = me?.workspaces.find((w) => w.id === scope);
+  if (!ws) return [];
+  return WORKSPACE_TABS.filter(([key]) => key !== "admins" || ws.standing !== "admin");
+}
+
+const defaultScope = () => me.workspaces[0]?.id ?? (me.is_super ? "system" : null);
+const validScope = (scope) => scope === "system" ? Boolean(me?.is_super) : typeof scope === "number" && Boolean(me?.workspaces.some((w) => w.id === scope));
+const defaultTab = (scope) => tabsFor(scope)[0]?.[0] ?? null;
+const validTab = (scope, tab) => Boolean(tab) && (tab === "me" || tab === "downloads" || tabsFor(scope).some(([key]) => key === tab));
+
+function routeHref(scope = current.scope, tab = current.tab, pageState = null) {
+  let sub = "";
+  const params = new URLSearchParams();
+  if (scope === "system") {
+    sub = "system/" + (SYSTEM_TAB_TO_SLUG[tab] ?? "workspaces");
+  } else if (typeof scope === "number") {
+    sub = "w/" + scope + "/" + (tab ?? "members");
+  } else if (tab === "me") {
+    sub = "me";
+  } else if (tab === "downloads") {
+    params.set("tab", "downloads");
+  }
+  if (PAGED_TABS.has(tab) && pageState) {
+    if (pageState.q) params.set("q", pageState.q);
+    if (pageState.offset > 0) params.set("offset", String(pageState.offset));
+  }
+  const base = rootHref(sub);
+  const qs = params.toString();
+  return qs ? base + "?" + qs : base;
+}
+
+function parseLocation(loc = location) {
+  let rel = loc.pathname.startsWith(ROOT.pathname)
+    ? loc.pathname.slice(ROOT.pathname.length)
+    : loc.pathname.replace(/^\//, "");
+  rel = rel.replace(/^\/+|\/+$/g, "");
+  let search = loc.search;
+  if (!rel && loc.hash.startsWith("#/")) {
+    const hashUrl = new URL(loc.hash.slice(2), ROOT);
+    rel = hashUrl.pathname.slice(ROOT.pathname.length).replace(/^\/+|\/+$/g, "");
+    if (!search) search = hashUrl.search;
+  }
+  const params = new URLSearchParams(search);
+  const q = params.get("q") ?? "";
+  const rawOffset = Number.parseInt(params.get("offset") ?? "0", 10);
+  const offset = Number.isFinite(rawOffset) && rawOffset > 0 ? rawOffset : 0;
+
+  if (!rel) {
+    return { scope: null, tab: params.get("tab") === "downloads" ? "downloads" : null, q, offset, explicitScope: false };
+  }
+  if (rel === "me") {
+    return { scope: null, tab: "me", q, offset, explicitScope: false };
+  }
+  const parts = rel.split("/");
+  if (parts[0] === "system" && parts.length <= 2) {
+    return { scope: "system", tab: parts[1] ? (SYSTEM_SLUG_TO_TAB[parts[1]] ?? null) : null, q, offset, explicitScope: true };
+  }
+  if (parts[0] === "w" && /^[1-9]\d*$/.test(parts[1] ?? "") && parts.length <= 3) {
+    const ws = Number(parts[1]);
+    const tab = parts[2] && WORKSPACE_TAB_KEYS.has(parts[2]) ? parts[2] : null;
+    return { scope: ws, tab, q, offset, explicitScope: true };
+  }
+  return { scope: null, tab: null, q: "", offset: 0, explicitScope: false };
+}
+
+function resolveRoute(parsed) {
+  const scope = validScope(parsed.scope) ? parsed.scope : defaultScope();
+  const scopeFellBack = parsed.explicitScope && scope !== parsed.scope;
+  const candidateTab = scopeFellBack ? null : parsed.tab;
+  const tab = validTab(scope, candidateTab) ? candidateTab : defaultTab(scope);
+  const keepQuery = !scopeFellBack && (parsed.tab === null || tab === parsed.tab) && PAGED_TABS.has(tab);
+  return { scope, tab, q: keepQuery ? parsed.q : "", offset: keepQuery ? parsed.offset : 0 };
+}
+
+function syncUrl({ replace = false } = {}) {
+  const target = routeHref(current.scope, current.tab, pages[current.tab]);
+  const now = location.pathname + location.search;
+  if (now === target && !location.hash) return;
+  if (replace) history.replaceState(null, "", target);
+  else history.pushState(null, "", target);
+}
+
+function applyLocation({ replace = true } = {}) {
+  const resolved = resolveRoute(parseLocation());
+  if (resolved.scope !== current.scope) pages = {};
+  current = { scope: resolved.scope, tab: resolved.tab };
+  if (PAGED_TABS.has(resolved.tab)) {
+    pages[resolved.tab] = { q: resolved.q, offset: resolved.offset };
+  }
+  syncUrl({ replace });
+}
+
+function navigate(scope, tab, { replace = false } = {}) {
+  const nextScope = validScope(scope) ? scope : defaultScope();
+  const nextTab = validTab(nextScope, tab) ? tab : defaultTab(nextScope);
+  const sameRoute = nextScope === current.scope && nextTab === current.tab;
+  if (nextScope !== current.scope) pages = {};
+  else if (!sameRoute && nextTab) delete pages[nextTab];
+  current = { scope: nextScope, tab: nextTab };
+  syncUrl({ replace: replace || sameRoute });
+  drawApp();
 }
 
 function switchScope(scope) {
-  current = { scope, tab: null };
-  pages = {};
-  drawApp();
+  navigate(scope, null);
 }
 
 function userMenu() {
@@ -216,7 +343,7 @@ function userMenu() {
   return dropdownMenu(trigger, [
     scopes.length ? { title: "切换工作区", scroll: true, items: scopes } : null,
     { items: [
-      { label: "我的账号设置", icon: "settings", checked: current.tab === "me", onselect: () => { current.tab = "me"; drawApp(); } },
+      { label: "我的账号设置", icon: "settings", checked: current.tab === "me", onselect: () => navigate(current.scope, "me") },
       { label: "退出", id: "logout", icon: "logout", onselect: logout },
     ] },
   ]);
@@ -224,16 +351,36 @@ function userMenu() {
 
 function drawApp() {
   const items = tabsFor();
-  if (current.tab !== "me" && current.tab !== "downloads" && !items.some(([key]) => key === current.tab)) current.tab = items[0]?.[0] ?? null;
+  if (current.tab !== "me" && current.tab !== "downloads" && !items.some(([key]) => key === current.tab)) {
+    current.tab = items[0]?.[0] ?? null;
+    syncUrl({ replace: true });
+  }
   const scopeName = current.scope === "system" ? "系统管理" : myWorkspace()?.name;
+  const tabItems = [
+    ...items.map(([key, label]) => [key, label, { href: routeHref(current.scope, key) }]),
+    ["downloads", "下载客户端", { end: true, href: routeHref(current.scope, "downloads") }],
+    ["me", "我的账号设置", { end: true, href: routeHref(current.scope, "me") }],
+  ];
+  const tabLabel = tabItems.find(([key]) => key === current.tab)?.[1];
+  document.title = [tabLabel, scopeName, "varco 管理后台"].filter(Boolean).join(" · ");
+  const homeScope = defaultScope();
+  const homeTab = defaultTab(homeScope);
   const content = el("main", { id: "content" });
   show(
     el("header", { class: "topbar" },
-      logo(),
+      el("a", {
+        class: "topbar-home",
+        href: routeHref(homeScope, homeTab),
+        onclick: (event) => {
+          if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+          event.preventDefault();
+          navigate(homeScope, homeTab);
+        },
+      }, logo()),
       scopeName && el("span", { class: "topbar-scope", title: scopeName }, scopeName),
       el("span", { class: "topbar-spacer" }),
       userMenu()),
-    tabs([...items, ["downloads", "下载客户端", { end: true }], ["me", "我的账号设置", { end: true }]], current.tab, (key) => { current.tab = key; drawApp(); }),
+    tabs(tabItems, current.tab, (key) => navigate(current.scope, key)),
     content,
   );
   // On a narrow screen the tab bar scrolls, and the chosen tab may be off the end.
@@ -242,12 +389,14 @@ function drawApp() {
 }
 
 async function drawTab(content) {
+  const seq = ++drawSeq;
   const draw = VIEWS[current.tab] ?? viewNothing;
   try {
     const view = await draw();
+    if (seq !== drawSeq) return;
     content.replaceChildren(...[view].flat().filter(Boolean));
   } catch (error) {
-    toast(error.message, "error");
+    if (seq === drawSeq) toast(error.message, "error");
   }
 }
 
@@ -337,7 +486,7 @@ function assistActionsFor(codeSecret, ticket, clients) {
           setBusy(copyLink, false);
         }
       }
-      const linkUrl = new URL("downloads?id=" + encodeURIComponent(resolved), location.href).href;
+      const linkUrl = rootUrl("downloads?id=" + encodeURIComponent(resolved)).href;
       linkHolder.textContent = linkUrl;
       const ok = await copyText(linkUrl, linkHolder);
       copyLink.lastChild.textContent = ok ? "链接已复制" : "复制失败";
@@ -359,7 +508,7 @@ function assistActionsFor(codeSecret, ticket, clients) {
           const payload = ticket ? { ticket } : { code: codeSecret };
           const prepared = await api("POST", "downloads/prepare", payload);
           const link = el("a", {
-            href: "downloads/assist/" + encodeURIComponent(prepared.ticket) + "/" + encodeURIComponent(c.file),
+            href: rootHref("downloads/assist/" + encodeURIComponent(prepared.ticket) + "/" + encodeURIComponent(c.file)),
           });
           document.body.append(link);
           link.click();
@@ -826,5 +975,11 @@ const VIEWS = {
   workspaces: viewWorkspaces, users: viewUsers, sbans: viewGlobalBans, saudit: viewGlobalAudit,
   stokens: viewGlobalTokens, settings: viewSettings, me: viewMe, downloads: viewDownloads,
 };
+
+addEventListener("popstate", () => {
+  if (!me || me.must_change_password || me.setup_needed) return;
+  applyLocation({ replace: true });
+  drawApp();
+});
 
 boot();
