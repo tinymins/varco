@@ -172,6 +172,26 @@ macOS 的 `varco.app` 请把配置放在 `varco.app/Contents/MacOS/varco.toml`�
 
 **1.0 与旧版不兼容**：不再有配置文件，也不迁移旧数据。升级后重新初始化，并重新发 Code。1.0 测试版的数据同样不能直接使用。旧版的说明见 [v0.3.0 的 README](https://github.com/tinymins/varco/blob/v0.3.0/README.md)。
 
+### 安装（Docker Compose）
+
+[vmins/varco](https://hub.docker.com/r/vmins/varco) 支持 Linux amd64 和 arm64，包含后台可下载的全部 8 个客户端。把 [compose.yaml](compose.yaml) 放在一个独立目录里，进入该目录执行：
+
+```sh
+docker compose up -d --wait
+curl -fsS http://127.0.0.1:8444/healthz
+```
+
+Compose 对外发布中继端口 `8443/tcp`，请在防火墙或云安全组放行。容器内后台监听 `0.0.0.0:8444`，在宿主机上仅映射到 `127.0.0.1:8444`。
+
+首次启动返回 `{"relay_listening":false}` 属于正常现象。按[初始化](#初始化)完成设置，中继监听地址填 `0.0.0.0:8443`，再检查 `relay_listening` 是否变为 `true`。
+
+数据库和服务端密钥保存在命名卷 `varco-data`，挂载到 `/var/lib/varco`。容器以 UID/GID `10001:10001` 运行。升级时在原目录执行以下命令，保留数据卷。要固定版本，可把 Compose 中的 `latest` 换成具体版本号，例如 `1.3.0`。
+
+```sh
+docker compose pull
+docker compose up -d
+```
+
 ### 安装（systemd）
 
 记得在防火墙或云安全组放行中继的 TCP 端口（默认 8443）。
@@ -310,7 +330,10 @@ scripts/package.sh        # 在 macOS 上本地构建发布产物到 dist/
 | CI | 推送到 main、Pull Request | fmt、clippy；Linux / macOS / Windows 测试；端到端测试 |
 | Release | 推送 `v*` 标签 | 构建全部平台，附校验和发布到 Releases |
 | Release（手动运行） | Actions 页面 | 只构建产物，不发布 |
+| Docker Hub | 稳定版 Release 发布成功，或从 main 手动指定已有正式版标签 | 校验两个 Linux 服务端包，发布多架构镜像。仅最新正式版更新 `latest` |
 | Website | `site/` 有改动并推送到 main | 部署官网到 GitHub Pages |
+
+Docker Hub 发布使用仓库 Actions Secrets `DOCKERHUB_USERNAME` 和 `DOCKERHUB_TOKEN`，需要对 `vmins/varco` 有读写权限。手动补发镜像时选择 **Docker Hub** 工作流，输入带 `v` 的标签（例如 `v1.3.0`），镜像版本号去掉前缀 `v`。
 
 发布新版本：修改 `Cargo.toml` 的 `version`，提交后执行：
 

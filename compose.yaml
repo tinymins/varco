@@ -1,0 +1,12 @@
+services:
+  varco:
+    image: vmins/varco:latest
+    restart: unless-stopped
+    ports:
+      - "8443:8443"
+      - "127.0.0.1:8444:8444"
+    volumes:
+      - varco-data:/var/lib/varco
+
+volumes:
+  varco-data:
