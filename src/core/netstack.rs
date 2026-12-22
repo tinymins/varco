@@ -594,9 +594,13 @@ mod tests {
             let mut buf = vec![0; 2048];
             let mut seen = 0u64;
             while let Ok(len) = from.recv(&mut buf).await {
-                seen += 1;
-                if drop_every.is_some_and(|every| seen.is_multiple_of(every)) {
-                    continue;
+                if let Some(every) = drop_every {
+                    // Pace the lossy link so a whole burst cannot outrun its ACKs.
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                    seen += 1;
+                    if seen.is_multiple_of(every) {
+                        continue;
+                    }
                 }
                 if to.send(&buf[..len]).await.is_err() {
                     break;
