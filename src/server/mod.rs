@@ -283,22 +283,19 @@ fn join_member(hub: &Hub, hello: &Hello, peer: IpAddr) -> Result<(Session, Autho
     let store = hub.store().ok_or(RejectReason::InvalidCredential)?;
     let device = hello.device_id.as_deref().filter(|id| device::is_valid(id));
     let authorized = authorize(store, hello, device, peer)?;
-    let session = hub.join(
+    let session = hub.join_with_details(
         authorized.workspace,
         &hello.client_id,
         &hello.hostname,
         hello.prev_ip,
-        Instant::now(),
-    )?;
-    hub.describe(
-        &session,
         Details {
             peer: Some(peer.to_canonical()),
             device: device.map(str::to_owned),
             code: Some(authorized.code_id.clone()),
             since: unix_now(),
         },
-    );
+        Instant::now(),
+    )?;
     // A ban or revocation recorded after the checks above found no member to
     // disconnect, so look again now that this one can be found.
     let now = unix_now();

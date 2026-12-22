@@ -1212,3 +1212,133 @@ async fn assist_ticket_redeems_over_tls_until_revoked() {
     let _ = peer.stop.send(true);
     let _ = peer.task.await;
 }
+
+fn spawn_peer_with_resume(
+    credential: Credential,
+    name: &str,
+    resume: engine::SessionResume,
+) -> Peer {
+    let (inject, from_os) = mpsc::unbounded_channel();
+    let (to_os, delivered) = mpsc::unbounded_channel();
+    let created = Arc::new(AtomicUsize::new(0));
+    let factory = FakeFactory {
+        parts: Mutex::new(Some((from_os, to_os))),
+        created: created.clone(),
+    };
+    let (status_tx, status) = watch::channel(Status::default());
+    let (stop, stop_rx) = watch::channel(false);
+    let counters = Arc::new(Counters::default());
+    let task = tokio::spawn(engine::run_with_resume(
+        credential,
+        name.to_owned(),
+        factory,
+        status_tx,
+        counters.clone(),
+        stop_rx,
+        resume,
+    ));
+    Peer {
+        status,
+        counters,
+        inject,
+        delivered,
+        devices_created: created,
+        stop,
+        task,
+    }
+}
+
+#[tokio::test]
+async fn toggling_connection_in_one_run_replaces_lingering_socket_keeps_ip_and_once_code() {
+    use varco::core::backend::ClientRun;
+
+    let server = start_managed("toggle-same-run").await;
+    let (code_id, secret) = server.once();
+    let credential = Credential {
+        server: server.addr.to_string(),
+        pin: server.identity.pin,
+        secret,
+        ssh_pubkey: None,
+    };
+    let mut client_run = ClientRun::new();
+    let run_client_id = client_run.client_id(&credential);
+
+    // Simulate an earlier toggle whose TCP FIN never arrived (still open on the server).
+    let mut lingering = server.raw(secret, &run_client_id, None).await;
+    assert!(lingering.welcomed());
+    lingering.send_first_frame().await;
+    server.wait_used(&code_id, 1).await;
+    let initial_ip = server.hub.members(server.a)[0].ip;
+
+    // Toggling off and on in the same running window reuses `ClientRun`'s client_id.
+    for _ in 0..3 {
+        let mut peer = spawn_peer_with_resume(
+            credential.clone(),
+            "same-laptop",
+            client_run.resume(&credential),
+        );
+        let net = peer.connected().await;
+        client_run.remember_ip(&credential, net.ip);
+        assert_eq!(net.ip, initial_ip, "IP must not increment across toggles");
+        let members = server.hub.members(server.a);
+        assert_eq!(members.len(), 1, "no duplicate same-name entries");
+        assert_eq!(members[0].hostname, "same-laptop");
+        peer.stop.send(true).unwrap();
+        peer.task.await.unwrap();
+    }
+
+    // A separate process run (`ClientRun::new()`) still counts as a new run for a once-Code.
+    let fresh_run = ClientRun::new();
+    let mut second_process = spawn_peer_with_resume(
+        credential.clone(),
+        "reopened",
+        fresh_run.resume(&credential),
+    );
+    assert_eq!(second_process.failure().await, FailReason::CodeUsed);
+}
+
+#[tokio::test]
+async fn restarting_on_same_device_reuses_offline_ip_while_parallel_runs_coexist() {
+    let server = start_managed("device-ip-reuse").await;
+    let device = "d".repeat(64);
+
+    // Another machine occupies .1 so this device receives .2.
+    let mut other = server.raw(SECRET_A, "other-machine", None).await;
+    assert!(other.welcomed());
+    other.send_first_frame().await;
+
+    let mut run1 = server.raw(SECRET_A, "run-1", Some(&device)).await;
+    let Frame::Welcome(w1) = run1.reply.clone() else {
+        panic!("expected Welcome");
+    };
+    assert_eq!(w1.ip, Ipv4Addr::new(10, 1, 0, 2));
+    run1.send_first_frame().await;
+    drop(run1);
+
+    // Wait for the server to observe run-1 going offline.
+    for _ in 0..200 {
+        if server.hub.members(server.a).len() == 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(server.hub.members(server.a).len(), 1);
+
+    // Fresh process run (new client_id, same device_id) reclaims .2 instead of advancing to .3.
+    let mut run2 = server.raw(SECRET_A, "run-2", Some(&device)).await;
+    let Frame::Welcome(w2) = run2.reply.clone() else {
+        panic!("expected Welcome");
+    };
+    assert_eq!(w2.ip, Ipv4Addr::new(10, 1, 0, 2));
+    run2.send_first_frame().await;
+
+    // While run-2 stays online, another run sharing the same device_id and Code (e.g. a cloned VM)
+    // is NOT kicked: it gets .3 and both remain online simultaneously.
+    let mut run3 = server.raw(SECRET_A, "run-3", Some(&device)).await;
+    let Frame::Welcome(w3) = run3.reply.clone() else {
+        panic!("expected Welcome");
+    };
+    assert_eq!(w3.ip, Ipv4Addr::new(10, 1, 0, 3));
+    run3.send_first_frame().await;
+    assert_eq!(server.hub.members(server.a).len(), 3);
+}

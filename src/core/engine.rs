@@ -224,6 +224,21 @@ fn backoff_secs(attempt: u32) -> u64 {
     (jittered.round() as u64).clamp(1, MAX_BACKOFF_SECS)
 }
 
+#[derive(Debug, Clone)]
+pub struct SessionResume {
+    pub client_id: String,
+    pub prev_ip: Option<Ipv4Addr>,
+}
+
+impl Default for SessionResume {
+    fn default() -> Self {
+        Self {
+            client_id: new_client_id(),
+            prev_ip: None,
+        }
+    }
+}
+
 /// Runs until stopped or a permanent failure; the outcome is left in `status`.
 pub async fn run<F: DeviceFactory>(
     credential: Credential,
@@ -233,6 +248,27 @@ pub async fn run<F: DeviceFactory>(
     counters: Arc<Counters>,
     stop: watch::Receiver<bool>,
 ) {
+    run_with_resume(
+        credential,
+        hostname,
+        factory,
+        status,
+        counters,
+        stop,
+        SessionResume::default(),
+    )
+    .await
+}
+
+pub async fn run_with_resume<F: DeviceFactory>(
+    credential: Credential,
+    hostname: String,
+    factory: F,
+    status: watch::Sender<Status>,
+    counters: Arc<Counters>,
+    stop: watch::Receiver<bool>,
+    resume: SessionResume,
+) {
     run_with_directory(
         credential,
         hostname,
@@ -241,10 +277,12 @@ pub async fn run<F: DeviceFactory>(
         counters,
         stop,
         Directory::default(),
+        resume,
     )
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn run_with_directory<F: DeviceFactory>(
     credential: Credential,
     hostname: String,
@@ -253,8 +291,10 @@ pub(super) async fn run_with_directory<F: DeviceFactory>(
     counters: Arc<Counters>,
     mut stop: watch::Receiver<bool>,
     directory: Directory,
+    resume: SessionResume,
 ) {
-    let client_id = new_client_id();
+    let client_id = resume.client_id;
+    let mut remembered_ip = resume.prev_ip;
     let device_id = super::device::device_id();
     let mut device: Option<Arc<F::Device>> = None;
     let mut current: Option<NetInfo> = None;
@@ -262,7 +302,7 @@ pub(super) async fn run_with_directory<F: DeviceFactory>(
     let mut joined_before = false;
 
     loop {
-        let prev_ip = current.as_ref().map(|net| net.ip);
+        let prev_ip = current.as_ref().map(|net| net.ip).or(remembered_ip);
         let connected = tokio::select! {
             result = connect(&credential, &client_id, device_id.as_deref(), &hostname, prev_ip) => result,
             _ = stop.changed() => break,
@@ -295,6 +335,7 @@ pub(super) async fn run_with_directory<F: DeviceFactory>(
                     },
                 };
                 joined_before = true;
+                remembered_ip = Some(net.ip);
                 current = Some(net.clone());
                 let queries = member_ssh.then(|| directory.subscribe(net.ip));
                 info!(ip = %net.ip, network = %net.network, "joined");

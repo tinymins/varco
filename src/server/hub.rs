@@ -359,6 +359,30 @@ impl Hub {
         prev_ip: Option<Ipv4Addr>,
         now: Instant,
     ) -> Result<Session, RejectReason> {
+        self.join_inner(network, client_id, hostname, prev_ip, None, now)
+    }
+
+    pub fn join_with_details(
+        &self,
+        network: WorkspaceId,
+        client_id: &str,
+        hostname: &str,
+        prev_ip: Option<Ipv4Addr>,
+        details: Details,
+        now: Instant,
+    ) -> Result<Session, RejectReason> {
+        self.join_inner(network, client_id, hostname, prev_ip, Some(details), now)
+    }
+
+    fn join_inner(
+        &self,
+        network: WorkspaceId,
+        client_id: &str,
+        hostname: &str,
+        prev_ip: Option<Ipv4Addr>,
+        details: Option<Details>,
+        now: Instant,
+    ) -> Result<Session, RejectReason> {
         let net = self
             .network(network)
             .ok_or(RejectReason::InvalidCredential)?;
@@ -370,9 +394,10 @@ impl Hub {
         let state = &mut *guard;
         expire(state, now);
 
+        let device = details.as_ref().and_then(|d| d.device.as_deref());
         let ip = match state.leases.get(client_id) {
             Some(lease) => lease.ip,
-            None => allocate(net.cidr, state, prev_ip).ok_or(RejectReason::NetworkFull)?,
+            None => allocate(net.cidr, state, prev_ip, device).ok_or(RejectReason::NetworkFull)?,
         };
         state.next_session += 1;
         let session_id = state.next_session;
@@ -390,6 +415,9 @@ impl Hub {
                     old.kick.notify_one();
                 }
                 lease.hostname = hostname.clone();
+                if let Some(details) = details {
+                    lease.details = details;
+                }
             }
             None => {
                 state.by_ip.insert(ip, client_id.to_owned());
@@ -400,7 +428,7 @@ impl Hub {
                         hostname: hostname.clone(),
                         live: Some(live),
                         offline_since: now,
-                        details: Details::default(),
+                        details: details.unwrap_or_default(),
                     },
                 );
             }
@@ -546,15 +574,50 @@ fn expire(state: &mut State, now: Instant) {
     });
 }
 
-fn allocate(cidr: Ipv4Net, state: &State, prev_ip: Option<Ipv4Addr>) -> Option<Ipv4Addr> {
+fn reclaim_offline_device_lease(
+    state: &mut State,
+    device: Option<&str>,
+    wanted_ip: Option<Ipv4Addr>,
+) -> Option<Ipv4Addr> {
+    let device = device.filter(|id| !id.is_empty())?;
+    // Never touch an online lease: two runs sharing a device id (such as cloned
+    // VMs or two intentional sessions) must both stay connected with distinct IPs.
+    let chosen = state
+        .leases
+        .iter()
+        .filter(|(_, lease)| {
+            lease.live.is_none()
+                && lease.details.device.as_deref() == Some(device)
+                && wanted_ip.is_none_or(|ip| lease.ip == ip)
+        })
+        .min_by_key(|(_, lease)| lease.ip)
+        .map(|(client_id, _)| client_id.clone())?;
+    let removed = state.leases.remove(&chosen)?;
+    state.by_ip.remove(&removed.ip);
+    Some(removed.ip)
+}
+
+fn allocate(
+    cidr: Ipv4Net,
+    state: &mut State,
+    prev_ip: Option<Ipv4Addr>,
+    device: Option<&str>,
+) -> Option<Ipv4Addr> {
     // `hosts()` leaves out the network and broadcast addresses.
-    let usable = |ip: &Ipv4Addr| !state.by_ip.contains_key(ip);
     if let Some(ip) = prev_ip {
-        if cidr.hosts().any(|host| host == ip) && usable(&ip) {
-            return Some(ip);
+        if cidr.hosts().any(|host| host == ip) {
+            if !state.by_ip.contains_key(&ip) {
+                return Some(ip);
+            }
+            if let Some(reclaimed) = reclaim_offline_device_lease(state, device, Some(ip)) {
+                return Some(reclaimed);
+            }
         }
     }
-    cidr.hosts().find(usable)
+    if let Some(reclaimed) = reclaim_offline_device_lease(state, device, None) {
+        return Some(reclaimed);
+    }
+    cidr.hosts().find(|ip| !state.by_ip.contains_key(ip))
 }
 
 fn publish_members(net: &Network, state: &State) {
@@ -841,5 +904,58 @@ mod tests {
         let stats = hub.stats();
         let first = stats.iter().find(|s| s.workspace_id == 0).unwrap();
         assert_eq!((first.online, first.capacity), (1, 254));
+    }
+
+    #[test]
+    fn same_device_reclaims_its_offline_ip_on_a_new_run_without_kicking_online_runs() {
+        let hub = hub();
+        let now = Instant::now();
+        let details = |dev: &str| Details {
+            peer: None,
+            device: Some(dev.to_owned()),
+            code: Some("code-1".to_owned()),
+            since: 1,
+        };
+
+        // Another machine holds .1 so our device starts at .2.
+        let _other = hub
+            .join_with_details(0, "other", "other", None, details("dev-other"), now)
+            .unwrap();
+        let run1 = hub
+            .join_with_details(0, "run1", "laptop", None, details("dev-a"), now)
+            .unwrap();
+        assert_eq!(run1.ip, Ipv4Addr::new(10, 1, 0, 2));
+
+        // Quitting and starting a fresh run reuses .2 instead of marching to .3, .4...
+        hub.leave(&run1, now);
+        let run2 = hub
+            .join_with_details(0, "run2", "laptop", None, details("dev-a"), now)
+            .unwrap();
+        assert_eq!(run2.ip, Ipv4Addr::new(10, 1, 0, 2));
+
+        // While run2 is still online, a second simultaneous connection with the same
+        // device ID and Code is NOT kicked: it gets .3 and both stay online.
+        let parallel = hub
+            .join_with_details(0, "run3", "laptop-clone", None, details("dev-a"), now)
+            .unwrap();
+        assert_eq!(parallel.ip, Ipv4Addr::new(10, 1, 0, 3));
+        assert_eq!(hub.members(0).len(), 3);
+        let notified = run2.kick.notified();
+        tokio::pin!(notified);
+        assert!(!notified.as_mut().enable(), "online run must not be kicked");
+
+        // Different devices still cannot take dev-a's offline lease before expiry.
+        hub.leave(&run2, now);
+        hub.leave(&parallel, now);
+        let stranger = hub
+            .join_with_details(0, "stranger", "stranger", None, details("dev-b"), now)
+            .unwrap();
+        assert_eq!(stranger.ip, Ipv4Addr::new(10, 1, 0, 4));
+
+        // When dev-a comes back again, it reclaims its lowest offline address (.2).
+        let back = hub
+            .join_with_details(0, "run4", "laptop", None, details("dev-a"), now)
+            .unwrap();
+        assert_eq!(back.ip, Ipv4Addr::new(10, 1, 0, 2));
     }
 }

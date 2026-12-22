@@ -6,7 +6,7 @@ use std::rc::Rc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 use tokio::runtime::Handle;
-use varco::core::backend::{self, Connection};
+use varco::core::backend::{self, ClientRun, Connection};
 use varco::core::engine::{self, Phase, Status};
 use varco::core::error::FailReason;
 use varco::core::ssh::{self, store, SshService, SshState};
@@ -131,6 +131,9 @@ fn member_clipboard(ip: Ipv4Addr, hostname: &str, ssh: Option<MemberSsh>) -> Sha
 
 struct Session {
     connection: Connection,
+    credential: Credential,
+    /// Keeps another window from opening a second connection to this same Code.
+    _credential_guard: Option<instance::SlotGuard>,
     /// The key this connection was started with: used, and never remembered.
     package_key: Option<String>,
     last_tx: u64,
@@ -269,11 +272,21 @@ fn show_status(app: &App, status: &Status) {
     });
 }
 
-fn tick(app: &App, slot: &mut Option<Session>, ssh_service: Option<&SshService>) {
+fn tick(
+    app: &App,
+    slot: &mut Option<Session>,
+    ssh_service: Option<&SshService>,
+    client_run: &RefCell<ClientRun>,
+) {
     let Some(session) = slot.as_mut() else {
         return;
     };
     let status = session.connection.status.borrow().clone();
+    if let Some(net) = &status.net {
+        client_run
+            .borrow_mut()
+            .remember_ip(&session.credential, net.ip);
+    }
     let elapsed = session.last_tick.elapsed();
     let counters = &session.connection.counters;
     let (tx, rx) = (
@@ -442,43 +455,411 @@ fn start_ssh(
     }
 }
 
-fn begin_credential_session(
-    app: &App,
-    runtime: &Handle,
-    settings: &Launch,
-    session_slot: &Rc<RefCell<Option<Session>>>,
-    service_slot: &Rc<RefCell<Option<SshService>>>,
-    credential: Credential,
-    use_checkbox_ssh_only: bool,
-) {
-    let mut slot = session_slot.borrow_mut();
-    if slot.is_some() {
-        return;
-    }
-    let package_key = settings.granted_key(&credential);
-    let ssh_only = if use_checkbox_ssh_only {
-        app.get_ssh_only()
-    } else {
-        let computed = settings.ssh_only_for(&credential);
-        app.set_ssh_only(computed);
-        computed
-    };
-    app.set_assist_mode(package_key.is_some());
-    app.set_error_text(SharedString::new());
-    app.set_busy(true);
-    let connection = backend::start(runtime, credential, ssh_only);
-    if let Some(key) = &package_key {
-        show_key_validity(app, key);
-        app.set_ssh_pubkey(key.as_str().into());
-        *service_slot.borrow_mut() = start_ssh(app, runtime, &connection, Some(key));
-    }
-    *slot = Some(Session {
-        connection,
-        package_key,
-        last_tx: 0,
-        last_rx: 0,
-        last_tick: Instant::now(),
+fn raise_window(app: &App) {
+    use slint::winit_030::WinitWindowAccessor;
+    app.window().set_minimized(false);
+    let _ = app.show();
+    app.window().with_winit_window(|window| {
+        window.set_minimized(false);
+        window.set_visible(true);
+        window.focus_window();
     });
+}
+
+/// Prevents duplicate local GUI runs of the same connection (or two blank windows)
+/// when closing the window only hid it to the system tray. Locks are kernel-held
+/// file descriptors so a crashed process never leaves a stale lock behind.
+mod instance {
+    use sha2::{Digest, Sha256};
+    use std::fs::File;
+    use std::io::{self, Read, Seek, SeekFrom, Write};
+    use std::net::SocketAddr;
+    use std::path::{Path, PathBuf};
+    use std::sync::Arc;
+    use std::time::Duration;
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+    use tokio::runtime::Handle;
+    use varco::core::engine;
+    use varco::credential::Credential;
+    use varco::launch::{Launch, ResolvedTicket, Target};
+
+    pub const MANUAL_KEY: &str = "manual";
+
+    fn hex16(bytes: &[u8]) -> String {
+        bytes[..16].iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    pub fn credential_key(credential: &Credential) -> String {
+        let digest = Sha256::new()
+            .chain_update("varco-gui-cred-v1:")
+            .chain_update(&credential.server)
+            .chain_update([0])
+            .chain_update(credential.pin)
+            .chain_update(credential.secret)
+            .finalize();
+        format!("cred-{}", hex16(&digest))
+    }
+
+    pub fn ticket_key(ticket: &ResolvedTicket) -> String {
+        let digest = Sha256::new()
+            .chain_update("varco-gui-ticket-v1:")
+            .chain_update(&ticket.server)
+            .chain_update([0])
+            .chain_update(ticket.pin)
+            .chain_update(ticket.ticket)
+            .finalize();
+        format!("ticket-{}", hex16(&digest))
+    }
+
+    pub fn startup_key(settings: &Launch) -> String {
+        if let Some(code) = &settings.code {
+            return match settings.target(code) {
+                Ok(Target::Direct(cred)) => credential_key(&cred),
+                Ok(Target::Ticket(ticket)) => ticket_key(&ticket),
+                Err(_) => {
+                    let digest = Sha256::new()
+                        .chain_update("varco-gui-raw-v1:")
+                        .chain_update(code.trim())
+                        .finalize();
+                    format!("raw-{}", hex16(&digest))
+                }
+            };
+        }
+        if let Some(ticket) = &settings.ticket {
+            return ticket_key(ticket);
+        }
+        MANUAL_KEY.to_owned()
+    }
+
+    #[derive(Clone)]
+    pub struct Endpoint {
+        addr: SocketAddr,
+        token: String,
+    }
+
+    pub struct WakeListener {
+        endpoint: Endpoint,
+        listener: std::net::TcpListener,
+    }
+
+    impl WakeListener {
+        pub fn bind() -> io::Result<Self> {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+            listener.set_nonblocking(true)?;
+            let addr = listener.local_addr()?;
+            Ok(Self {
+                endpoint: Endpoint {
+                    addr,
+                    token: engine::new_client_id(),
+                },
+                listener,
+            })
+        }
+
+        pub fn endpoint(&self) -> Endpoint {
+            self.endpoint.clone()
+        }
+
+        pub fn spawn(self, runtime: &Handle, on_wake: impl Fn() + Send + Sync + 'static) {
+            let token = self.endpoint.token;
+            let std_listener = self.listener;
+            let on_wake = Arc::new(on_wake);
+            runtime.spawn(async move {
+                let Ok(listener) = tokio::net::TcpListener::from_std(std_listener) else {
+                    return;
+                };
+                let expected = format!("show {token}");
+                while let Ok((stream, _)) = listener.accept().await {
+                    let expected = expected.clone();
+                    let on_wake = on_wake.clone();
+                    tokio::spawn(async move {
+                        let _ = tokio::time::timeout(Duration::from_secs(1), async move {
+                            let (reader, mut writer) = tokio::io::split(stream);
+                            let mut limited = BufReader::new(reader.take(256));
+                            let mut line = String::new();
+                            if limited.read_line(&mut line).await.is_ok() && line.trim() == expected
+                            {
+                                on_wake();
+                                let _ = writer.write_all(b"ok\n").await;
+                                let _ = writer.flush().await;
+                            }
+                        })
+                        .await;
+                    });
+                }
+            });
+        }
+    }
+
+    /// Holds the lock until dropped. The file itself is never unlinked so two
+    /// processes cannot race onto different inodes.
+    pub struct SlotGuard(File);
+
+    impl Drop for SlotGuard {
+        fn drop(&mut self) {
+            let _ = self.0.set_len(0);
+        }
+    }
+
+    pub enum Acquire {
+        Acquired(SlotGuard),
+        AlreadyRunning,
+        Unavailable,
+    }
+
+    #[derive(Clone)]
+    pub struct Registry {
+        dir: PathBuf,
+    }
+
+    impl Registry {
+        pub fn open_default() -> Option<Self> {
+            let base = dirs::runtime_dir()
+                .or_else(dirs::data_local_dir)
+                .unwrap_or_else(std::env::temp_dir);
+            Self::at(base.join("varco").join("instances")).ok()
+        }
+
+        pub fn at(dir: PathBuf) -> io::Result<Self> {
+            std::fs::create_dir_all(&dir)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
+            }
+            Ok(Self { dir })
+        }
+
+        pub fn acquire(&self, key: &str, endpoint: &Endpoint) -> Acquire {
+            let path = self.dir.join(format!("{key}.lock"));
+            match try_lock_file(&path) {
+                Ok(Ok(mut file)) => {
+                    let _ = file.set_len(0);
+                    let _ = file.seek(SeekFrom::Start(0));
+                    let line = format!("{} {}\n", endpoint.addr, endpoint.token);
+                    if file.write_all(line.as_bytes()).is_err() || file.flush().is_err() {
+                        return Acquire::Unavailable;
+                    }
+                    Acquire::Acquired(SlotGuard(file))
+                }
+                Ok(Err(())) => {
+                    wake_owner(&path);
+                    Acquire::AlreadyRunning
+                }
+                Err(_) => Acquire::Unavailable,
+            }
+        }
+    }
+
+    fn parse_endpoint(text: &str) -> Option<Endpoint> {
+        let mut parts = text.split_ascii_whitespace();
+        let addr: SocketAddr = parts.next()?.parse().ok()?;
+        let token = parts.next()?;
+        if !addr.ip().is_loopback() || token.is_empty() {
+            return None;
+        }
+        Some(Endpoint {
+            addr,
+            token: token.to_owned(),
+        })
+    }
+
+    fn wake_owner(path: &Path) {
+        for attempt in 0..15 {
+            if let Some(endpoint) = read_lock_file(path).ok().and_then(|t| parse_endpoint(&t)) {
+                if send_wake(&endpoint) {
+                    return;
+                }
+            }
+            if attempt < 14 {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+    }
+
+    fn send_wake(endpoint: &Endpoint) -> bool {
+        let timeout = Duration::from_millis(400);
+        let Ok(mut stream) = std::net::TcpStream::connect_timeout(&endpoint.addr, timeout) else {
+            return false;
+        };
+        let _ = stream.set_write_timeout(Some(timeout));
+        let _ = stream.set_read_timeout(Some(timeout));
+        let cmd = format!("show {}\n", endpoint.token);
+        if stream.write_all(cmd.as_bytes()).is_err() || stream.flush().is_err() {
+            return false;
+        }
+        let mut ack = [0u8; 3];
+        let _ = stream.read(&mut ack);
+        true
+    }
+
+    #[cfg(unix)]
+    fn try_lock_file(path: &Path) -> io::Result<Result<File, ()>> {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::fs::OpenOptionsExt;
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .open(path)?;
+        // SAFETY: `file` is a valid open descriptor and LOCK_NB never blocks.
+        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        if rc == 0 {
+            return Ok(Ok(file));
+        }
+        let err = io::Error::last_os_error();
+        if err.kind() == io::ErrorKind::WouldBlock || err.raw_os_error() == Some(libc::EACCES) {
+            Ok(Err(()))
+        } else {
+            Err(err)
+        }
+    }
+
+    #[cfg(unix)]
+    fn read_lock_file(path: &Path) -> io::Result<String> {
+        let mut text = String::new();
+        File::open(path)?.read_to_string(&mut text)?;
+        Ok(text)
+    }
+
+    #[cfg(windows)]
+    fn try_lock_file(path: &Path) -> io::Result<Result<File, ()>> {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_SHARE_READ: u32 = 0x0000_0001;
+        const ERROR_SHARING_VIOLATION: i32 = 32;
+        const ERROR_LOCK_VIOLATION: i32 = 33;
+        match std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .share_mode(FILE_SHARE_READ)
+            .open(path)
+        {
+            Ok(file) => Ok(Ok(file)),
+            Err(err)
+                if matches!(
+                    err.raw_os_error(),
+                    Some(ERROR_SHARING_VIOLATION | ERROR_LOCK_VIOLATION)
+                ) =>
+            {
+                Ok(Err(()))
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    #[cfg(windows)]
+    fn read_lock_file(path: &Path) -> io::Result<String> {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_SHARE_READ: u32 = 0x0000_0001;
+        const FILE_SHARE_WRITE: u32 = 0x0000_0002;
+        let mut file = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+            .open(path)?;
+        let mut text = String::new();
+        file.read_to_string(&mut text)?;
+        Ok(text)
+    }
+}
+
+#[derive(Clone)]
+struct InstanceContext {
+    startup_slot: String,
+    registry: Option<instance::Registry>,
+    endpoint: Option<instance::Endpoint>,
+}
+
+impl InstanceContext {
+    fn acquire_credential(
+        &self,
+        credential: &Credential,
+    ) -> Result<Option<instance::SlotGuard>, ()> {
+        let key = instance::credential_key(credential);
+        if key == self.startup_slot {
+            return Ok(None);
+        }
+        let (Some(registry), Some(endpoint)) = (&self.registry, &self.endpoint) else {
+            return Ok(None);
+        };
+        match registry.acquire(&key, endpoint) {
+            instance::Acquire::Acquired(guard) => Ok(Some(guard)),
+            instance::Acquire::AlreadyRunning => Err(()),
+            instance::Acquire::Unavailable => Ok(None),
+        }
+    }
+}
+
+#[derive(Clone)]
+struct SessionEnv {
+    runtime: Handle,
+    settings: Rc<Launch>,
+    session: Rc<RefCell<Option<Session>>>,
+    ssh_service: Rc<RefCell<Option<SshService>>>,
+    client_run: Rc<RefCell<ClientRun>>,
+    instances: InstanceContext,
+}
+
+impl SessionEnv {
+    fn begin_credential(
+        &self,
+        app: &App,
+        credential: Credential,
+        use_checkbox_ssh_only: bool,
+        quit_if_duplicate: bool,
+    ) {
+        let mut slot = self.session.borrow_mut();
+        if slot.is_some() {
+            return;
+        }
+        let package_key = self.settings.granted_key(&credential);
+        let assist_mode = package_key.is_some();
+        app.set_assist_mode(assist_mode);
+        let credential_guard = match self.instances.acquire_credential(&credential) {
+            Ok(guard) => guard,
+            Err(()) => {
+                app.set_busy(false);
+                app.set_joined(false);
+                if quit_if_duplicate {
+                    let _ = slint::quit_event_loop();
+                } else if assist_mode {
+                    set_assist_failure(app, "该连接已在运行，已唤起窗口", true);
+                } else {
+                    app.set_error_text("该连接已在另一个窗口中运行，已为你唤起".into());
+                }
+                return;
+            }
+        };
+        let ssh_only = if use_checkbox_ssh_only {
+            app.get_ssh_only()
+        } else {
+            let computed = self.settings.ssh_only_for(&credential);
+            app.set_ssh_only(computed);
+            computed
+        };
+        app.set_error_text(SharedString::new());
+        app.set_busy(true);
+        let resume = self.client_run.borrow().resume(&credential);
+        let connection =
+            backend::start_with_resume(&self.runtime, credential.clone(), ssh_only, resume);
+        if let Some(key) = &package_key {
+            show_key_validity(app, key);
+            app.set_ssh_pubkey(key.as_str().into());
+            *self.ssh_service.borrow_mut() = start_ssh(app, &self.runtime, &connection, Some(key));
+        }
+        *slot = Some(Session {
+            connection,
+            credential,
+            _credential_guard: credential_guard,
+            package_key,
+            last_tx: 0,
+            last_rx: 0,
+            last_tick: Instant::now(),
+        });
+    }
 }
 
 fn begin_ticket_session(
@@ -546,6 +927,23 @@ mod os_repaint {
 
 /// `Err` means no window could be created, and the caller falls back to the CLI.
 pub fn run(runtime: Handle, launch: &Launch) -> Result<(), slint::PlatformError> {
+    let settings = Rc::new(Launch {
+        problem: None,
+        ..launch.clone()
+    });
+    let startup_slot = instance::startup_key(&settings);
+    let instance_registry = instance::Registry::open_default();
+    let wake_listener = instance::WakeListener::bind().ok();
+    let wake_endpoint = wake_listener.as_ref().map(instance::WakeListener::endpoint);
+    let _startup_guard = match (&instance_registry, &wake_endpoint) {
+        (Some(registry), Some(endpoint)) => match registry.acquire(&startup_slot, endpoint) {
+            instance::Acquire::Acquired(guard) => Some(guard),
+            instance::Acquire::AlreadyRunning => return Ok(()),
+            instance::Acquire::Unavailable => None,
+        },
+        _ => None,
+    };
+
     // The software renderer is used everywhere: it needs no GPU, so remote
     // desktops and bare virtual machines behave the same as anything else.
     let selector = slint::BackendSelector::new()
@@ -560,24 +958,40 @@ pub fn run(runtime: Handle, launch: &Launch) -> Result<(), slint::PlatformError>
     {
         *repaint_target.borrow_mut() = app.as_weak();
     }
+    if let Some(listener) = wake_listener {
+        let weak = app.as_weak();
+        listener.spawn(&runtime, move || {
+            let _ = weak.upgrade_in_event_loop(|app| raise_window(&app));
+        });
+    }
     let session: Rc<RefCell<Option<Session>>> = Rc::default();
     let ssh_service: Rc<RefCell<Option<SshService>>> = Rc::default();
+    let client_run: Rc<RefCell<ClientRun>> = Rc::default();
     let last_retry: Rc<RefCell<Option<PendingRetry>>> = Rc::default();
     let attempt_gen: Rc<Cell<u64>> = Rc::new(Cell::new(0));
     let (ticket_tx, ticket_rx) =
         std::sync::mpsc::channel::<(u64, Result<Credential, FailReason>)>();
-    let settings = Rc::new(Launch {
-        problem: None,
-        ..launch.clone()
-    });
     let ticked_for_key = Rc::new(Cell::new(false));
+    let session_env = SessionEnv {
+        runtime: runtime.clone(),
+        settings: settings.clone(),
+        session: session.clone(),
+        ssh_service: ssh_service.clone(),
+        client_run: client_run.clone(),
+        instances: InstanceContext {
+            startup_slot,
+            registry: instance_registry,
+            endpoint: wake_endpoint,
+        },
+    };
+    let auto_ticket_startup = Rc::new(Cell::new(
+        launch.problem.is_none() && settings.code.is_none() && settings.ticket.is_some(),
+    ));
 
     let weak = app.as_weak();
-    let resolved_session = session.clone();
-    let resolved_service = ssh_service.clone();
-    let resolved_runtime = runtime.clone();
-    let resolved_settings = settings.clone();
+    let resolved_env = session_env.clone();
     let resolved_gen = attempt_gen.clone();
+    let resolved_startup = auto_ticket_startup.clone();
     app.on_ticket_resolved(move || {
         let Some(app) = weak.upgrade() else {
             return;
@@ -586,17 +1000,10 @@ pub fn run(runtime: Handle, launch: &Launch) -> Result<(), slint::PlatformError>
             if resolved_gen.get() != gen {
                 continue;
             }
+            let quit_if_duplicate = resolved_startup.replace(false);
             match outcome {
                 Ok(credential) => {
-                    begin_credential_session(
-                        &app,
-                        &resolved_runtime,
-                        &resolved_settings,
-                        &resolved_session,
-                        &resolved_service,
-                        credential,
-                        false,
-                    );
+                    resolved_env.begin_credential(&app, credential, false, quit_if_duplicate);
                 }
                 Err(reason) => {
                     show_assist_failure(&app, &reason);
@@ -642,10 +1049,7 @@ pub fn run(runtime: Handle, launch: &Launch) -> Result<(), slint::PlatformError>
     });
 
     let weak = app.as_weak();
-    let confirm_session = session.clone();
-    let confirm_service = ssh_service.clone();
-    let confirm_runtime = runtime.clone();
-    let confirm_settings = settings.clone();
+    let confirm_env = session_env.clone();
     let confirm_retry = last_retry.clone();
     let confirm_gen = attempt_gen.clone();
     let confirm_tx = ticket_tx.clone();
@@ -653,29 +1057,27 @@ pub fn run(runtime: Handle, launch: &Launch) -> Result<(), slint::PlatformError>
         let Some(app) = weak.upgrade() else {
             return;
         };
-        if confirm_session.borrow().is_some() {
+        if confirm_env.session.borrow().is_some() {
             return;
         }
         app.set_error_text(SharedString::new());
         let code_str = code.to_string();
-        match confirm_settings.target(&code_str) {
+        match confirm_env.settings.target(&code_str) {
             Ok(Target::Direct(credential)) => {
                 *confirm_retry.borrow_mut() = Some(PendingRetry::Code(code_str));
                 let gen = confirm_gen.get().wrapping_add(1);
                 confirm_gen.set(gen);
-                begin_credential_session(
-                    &app,
-                    &confirm_runtime,
-                    &confirm_settings,
-                    &confirm_session,
-                    &confirm_service,
-                    credential,
-                    true,
-                );
+                confirm_env.begin_credential(&app, credential, true, false);
             }
             Ok(Target::Ticket(ticket)) => {
                 *confirm_retry.borrow_mut() = Some(PendingRetry::Ticket(ticket.clone()));
-                begin_ticket_session(&app, &confirm_runtime, &confirm_gen, &confirm_tx, ticket);
+                begin_ticket_session(
+                    &app,
+                    &confirm_env.runtime,
+                    &confirm_gen,
+                    &confirm_tx,
+                    ticket,
+                );
             }
             Err(message) => {
                 if app.get_assist_mode() {
@@ -807,12 +1209,18 @@ pub fn run(runtime: Handle, launch: &Launch) -> Result<(), slint::PlatformError>
     let tick_session = session.clone();
     let tick_service = ssh_service.clone();
     let tick_runtime = runtime.clone();
+    let tick_run = client_run.clone();
     let timer = Timer::default();
     timer.start(TimerMode::Repeated, REFRESH, move || {
         if let Some(app) = weak.upgrade() {
             {
                 let service = tick_service.borrow();
-                tick(&app, &mut tick_session.borrow_mut(), service.as_ref());
+                tick(
+                    &app,
+                    &mut tick_session.borrow_mut(),
+                    service.as_ref(),
+                    &tick_run,
+                );
             }
             let mut service = tick_service.borrow_mut();
             // Leaving the network takes the server with it.
@@ -877,7 +1285,7 @@ pub fn run(runtime: Handle, launch: &Launch) -> Result<(), slint::PlatformError>
     let weak = app.as_weak();
     tray.on_show_window(move || {
         if let Some(app) = weak.upgrade() {
-            let _ = app.show();
+            raise_window(&app);
         }
     });
     tray.on_quit(|| {
@@ -926,6 +1334,88 @@ mod tests {
         assert_eq!(format_bytes(1023), "1023 B");
         assert_eq!(format_bytes(1536), "1.5 KB");
         assert_eq!(format_bytes(8 * 1024 * 1024), "8.0 MB");
+    }
+
+    #[test]
+    fn duplicate_instance_wakes_existing_owner_while_other_workspaces_coexist() {
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::Arc;
+
+        let dir = std::env::temp_dir().join(format!("varco-gui-lock-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let registry = instance::Registry::at(dir.clone()).unwrap();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+
+        let woken_a = Arc::new(AtomicUsize::new(0));
+        let listener_a = instance::WakeListener::bind().unwrap();
+        let endpoint_a = listener_a.endpoint();
+        let count_a = woken_a.clone();
+        listener_a.spawn(rt.handle(), move || {
+            count_a.fetch_add(1, Ordering::SeqCst);
+        });
+
+        let cred_a = Credential {
+            server: "vpn.example.com:8443".into(),
+            pin: [1; 32],
+            secret: [2; 32],
+            ssh_pubkey: None,
+        };
+        let cred_b = Credential {
+            server: "vpn.example.com:8443".into(),
+            pin: [1; 32],
+            secret: [3; 32],
+            ssh_pubkey: None,
+        };
+        let key_a = instance::credential_key(&cred_a);
+        let key_b = instance::credential_key(&cred_b);
+        assert_ne!(key_a, key_b);
+
+        let guard_a = match registry.acquire(&key_a, &endpoint_a) {
+            instance::Acquire::Acquired(guard) => guard,
+            _ => panic!("first instance must acquire its slot"),
+        };
+
+        // Launching the same connection again wakes the existing window instead.
+        let listener_dup = instance::WakeListener::bind().unwrap();
+        let dup_outcome = registry.acquire(&key_a, &listener_dup.endpoint());
+        assert!(matches!(dup_outcome, instance::Acquire::AlreadyRunning));
+        assert_eq!(woken_a.load(Ordering::SeqCst), 1);
+
+        // A different workspace's credential is independent and acquires its own slot.
+        let listener_b = instance::WakeListener::bind().unwrap();
+        let guard_b = match registry.acquire(&key_b, &listener_b.endpoint()) {
+            instance::Acquire::Acquired(guard) => guard,
+            _ => panic!("different workspace must not be blocked"),
+        };
+        drop(guard_b);
+
+        // Once the first instance exits, the slot can be acquired cleanly again.
+        drop(guard_a);
+        let reopened = registry.acquire(&key_a, &listener_dup.endpoint());
+        assert!(matches!(reopened, instance::Acquire::Acquired(_)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn startup_keys_separate_manual_from_configured_targets() {
+        let manual = Launch::default();
+        assert_eq!(instance::startup_key(&manual), instance::MANUAL_KEY);
+
+        let cred = Credential {
+            server: "vpn.example.com:8443".into(),
+            pin: [7; 32],
+            secret: [9; 32],
+            ssh_pubkey: None,
+        };
+        let configured = Launch {
+            code: Some(cred.encode()),
+            preconfigured: true,
+            ..Launch::default()
+        };
+        assert_eq!(
+            instance::startup_key(&configured),
+            instance::credential_key(&cred)
+        );
     }
 
     /// Renders the real window the way the winit backend does on Windows: into a

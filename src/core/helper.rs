@@ -5,8 +5,8 @@
 //!
 //! The socket sits in a fresh 0700 directory: only this user and root can reach it.
 //! The first line from the GUI is the Code; after it come [`Request`]s.
-use super::backend::{spawn_engine, Connection, SshHost};
-use super::engine::{self, Counters, DeviceFactory, Phase, Status};
+use super::backend::{spawn_engine_with_resume, Connection, SshHost};
+use super::engine::{self, Counters, DeviceFactory, Phase, SessionResume, Status};
 use super::error::FailReason;
 use super::netstack::NetstackFactory;
 use super::ssh::{store, SshService, SshState};
@@ -35,6 +35,13 @@ struct Update {
     tx_bytes: u64,
     rx_bytes: u64,
     ssh: SshState,
+}
+
+#[derive(Serialize, Deserialize)]
+struct StartRequest {
+    code: String,
+    client_id: String,
+    prev_ip: Option<std::net::Ipv4Addr>,
 }
 
 /// What the GUI asks of the helper once the Code has been sent. Keys travel as
@@ -89,6 +96,15 @@ impl SshLink {
 }
 
 pub fn start_elevated(runtime: &Handle, credential: Credential, ssh_only: bool) -> Connection {
+    start_elevated_with_resume(runtime, credential, ssh_only, SessionResume::default())
+}
+
+pub fn start_elevated_with_resume(
+    runtime: &Handle,
+    credential: Credential,
+    ssh_only: bool,
+    resume: SessionResume,
+) -> Connection {
     let (status_tx, status) = watch::channel(Status::default());
     let (stop, stop_rx) = watch::channel(false);
     let counters = Arc::new(Counters::default());
@@ -102,6 +118,7 @@ pub fn start_elevated(runtime: &Handle, credential: Credential, ssh_only: bool) 
         };
         let final_status = supervise(
             credential,
+            resume,
             ssh_only,
             &reports,
             &task_counters,
@@ -126,6 +143,7 @@ pub fn start_elevated(runtime: &Handle, credential: Credential, ssh_only: bool) 
 
 async fn supervise(
     credential: Credential,
+    resume: SessionResume,
     ssh_only: bool,
     reports: &GuiReports<'_>,
     counters: &Counters,
@@ -159,12 +177,23 @@ async fn supervise(
         None => Ok(None),
     };
     match accepted {
-        Ok(Some(stream)) => talk(stream, &credential, reports, counters, stop, requests).await,
+        Ok(Some(stream)) => {
+            talk(
+                stream,
+                &credential,
+                &resume,
+                reports,
+                counters,
+                stop,
+                requests,
+            )
+            .await
+        }
         // Without a NIC nothing needs root: the server then runs as this user.
         Ok(None) if ssh_only => {
             let (gui, local) = tokio::io::duplex(64 * 1024);
             let local = tokio::spawn(serve(local, NetstackFactory::new().0));
-            let phase = talk(gui, &credential, reports, counters, stop, requests).await;
+            let phase = talk(gui, &credential, &resume, reports, counters, stop, requests).await;
             let _ = local.await;
             phase
         }
@@ -178,13 +207,22 @@ async fn supervise(
 async fn talk<S: AsyncRead + AsyncWrite>(
     stream: S,
     credential: &Credential,
+    resume: &SessionResume,
     reports: &GuiReports<'_>,
     counters: &Counters,
     stop: watch::Receiver<bool>,
     mut requests: mpsc::UnboundedReceiver<Request>,
 ) -> Phase {
     let (reader, mut writer) = tokio::io::split(stream);
-    if let Err(error) = send_line(&mut writer, &credential.encode()).await {
+    let init = StartRequest {
+        code: credential.encode(),
+        client_id: resume.client_id.clone(),
+        prev_ip: resume.prev_ip,
+    };
+    let Ok(init_line) = serde_json::to_string(&init) else {
+        return Phase::Failed(FailReason::DeviceFailed("无法编码启动参数".to_owned()));
+    };
+    if let Err(error) = send_line(&mut writer, &init_line).await {
         return Phase::Failed(FailReason::DeviceFailed(error.to_string()));
     }
     let forward = async {
@@ -375,8 +413,18 @@ where
 {
     let (reader, mut writer) = tokio::io::split(stream);
     let mut lines = BufReader::new(reader).lines();
-    let Ok(Some(code)) = lines.next_line().await else {
+    let Ok(Some(first_line)) = lines.next_line().await else {
         return;
+    };
+    let (code, resume) = match serde_json::from_str::<StartRequest>(&first_line) {
+        Ok(req) => (
+            req.code,
+            SessionResume {
+                client_id: req.client_id,
+                prev_ip: req.prev_ip,
+            },
+        ),
+        Err(_) => (first_line, SessionResume::default()),
     };
     let Ok(credential) = Credential::parse(&code) else {
         let status = Status {
@@ -394,7 +442,8 @@ where
         }
         return;
     };
-    let (connection, mut engine_task) = spawn_engine(&Handle::current(), credential, factory);
+    let (connection, mut engine_task) =
+        spawn_engine_with_resume(&Handle::current(), credential, factory, resume);
     let mut status = connection.status.clone();
     let counters = &connection.counters;
     let mut server = Server::Off;
