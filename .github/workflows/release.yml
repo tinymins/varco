@@ -147,6 +147,9 @@ jobs:
           install -m 755 "artifacts/varco-linux-${{ matrix.arch }}" "$PACKAGE/varco"
           install -m 644 deploy/varco.service "$PACKAGE/varco.service"
           for client in artifacts/*; do
+            case "$(basename "$client")" in
+              varco-server-*) continue ;;
+            esac
             install -m 755 "$client" "$PACKAGE/clients/"
           done
           [ "$(ls "$PACKAGE/clients" | wc -l)" = 8 ]
