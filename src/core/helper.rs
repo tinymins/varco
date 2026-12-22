@@ -5,12 +5,13 @@
 //!
 //! The socket sits in a fresh 0700 directory: only this user and root can reach it.
 //! The first line from the GUI is the Code; after it come [`Request`]s.
-use super::backend::{hostname, Connection, SshHost};
+use super::backend::{spawn_engine, Connection, SshHost};
 use super::engine::{self, Counters, DeviceFactory, Phase, Status};
 use super::error::FailReason;
 use super::netstack::NetstackFactory;
 use super::ssh::{store, SshService, SshState};
 use crate::credential::Credential;
+use crate::proto::SshQuery;
 use russh::keys::ssh_key::LineEnding;
 use russh::keys::{PrivateKey, PublicKey};
 use serde::{Deserialize, Serialize};
@@ -45,6 +46,7 @@ enum Request {
         host_key: String,
     },
     SshOff,
+    Query(SshQuery),
 }
 
 pub fn is_root() -> bool {
@@ -61,6 +63,10 @@ pub(crate) struct SshLink {
 }
 
 impl SshLink {
+    pub(crate) fn query(&self, query: SshQuery) {
+        let _ = self.requests.send(Request::Query(query));
+    }
+
     pub(crate) fn start(&self, allowed: PublicKey, host_key: &PrivateKey) -> SshService {
         // Encoding keys that parsed cannot fail; if it ever did, the helper
         // reports the empty text as an invalid key.
@@ -388,18 +394,9 @@ where
         }
         return;
     };
-    let source = factory.ssh_source();
-    let (status_tx, mut status) = watch::channel(Status::default());
-    let (stop, stop_rx) = watch::channel(false);
-    let counters = Arc::new(Counters::default());
-    let mut engine_task = tokio::spawn(engine::run(
-        credential,
-        hostname(),
-        factory,
-        status_tx,
-        counters.clone(),
-        stop_rx,
-    ));
+    let (connection, mut engine_task) = spawn_engine(&Handle::current(), credential, factory);
+    let mut status = connection.status.clone();
+    let counters = &connection.counters;
     let mut server = Server::Off;
     let mut engine_done = false;
     let mut ticker = tokio::time::interval(REPORT_INTERVAL);
@@ -419,17 +416,16 @@ where
                             .ok()
                             .zip(PrivateKey::from_openssh(&host_key).ok());
                         server = match keys {
-                            Some((allowed, host_key)) => Server::On(SshService::start(
+                            Some((allowed, host_key)) => Server::On(connection.start_ssh(
                                 &Handle::current(),
                                 allowed,
                                 host_key,
-                                status.clone(),
-                                source.clone(),
                             )),
                             None => Server::Failed("SSH 密钥无效".to_owned()),
                         };
                     }
                     Ok(Request::SshOff) => server.turn_off().await,
+                    Ok(Request::Query(query)) => connection.query_ssh(query),
                     Err(_) => continue,
                 }
             }
@@ -450,7 +446,7 @@ where
     // Sessions end first, while the network they run over still exists.
     server.turn_off().await;
     if !engine_done {
-        let _ = stop.send(true);
+        let _ = connection.stop.send(true);
         let _ = engine_task.await;
     }
 }

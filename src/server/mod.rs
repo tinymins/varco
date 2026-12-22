@@ -7,8 +7,8 @@ use crate::core::device;
 use crate::credential::{decode_secret, encode_secret};
 use crate::embed::TicketId;
 use crate::proto::{
-    read_frame, write_frame, Frame, Hello, RedeemTicket, RejectReason, TicketRedeemed, Welcome,
-    MAX_CLIENT_FRAME, MTU, VERSION,
+    read_frame, write_frame, Frame, Hello, RedeemTicket, RejectReason, SshReply, TicketRedeemed,
+    Welcome, MAX_CLIENT_FRAME, MTU, VERSION,
 };
 use crate::tls;
 use anyhow::{Context, Result};
@@ -486,7 +486,7 @@ where
             .inspect_err(|detail| warn!(%detail, "connection not recorded"))
             .ok()
     });
-    let (pong_tx, pong_rx) = tokio::sync::mpsc::channel(8);
+    let (reply_tx, reply_rx) = tokio::sync::mpsc::channel(8);
     let packets = std::mem::replace(&mut session.rx, tokio::sync::mpsc::channel(1).1);
     let members = session.members.clone();
     let network = session.network.clone();
@@ -496,15 +496,16 @@ where
         network.clone(),
         traffic.clone(),
         ip,
+        session.session_id,
         reader,
-        pong_tx,
+        reply_tx,
         first,
     ));
     let mut write_task = tokio::spawn(write_loop(
         writer,
         packets,
         members,
-        pong_rx,
+        reply_rx,
         network,
         traffic.clone(),
     ));
@@ -528,8 +529,9 @@ async fn read_loop<R: AsyncRead + Unpin>(
     network: Arc<Network>,
     traffic: Arc<Traffic>,
     ip: std::net::Ipv4Addr,
+    session_id: u64,
     mut reader: R,
-    pong_tx: tokio::sync::mpsc::Sender<u64>,
+    replies: tokio::sync::mpsc::Sender<Frame>,
     mut first: Option<Frame>,
 ) {
     loop {
@@ -561,7 +563,12 @@ async fn read_loop<R: AsyncRead + Unpin>(
             }
             Frame::Ping(nonce) => {
                 // A full channel means pongs are not draining; the idle timer handles that.
-                let _ = pong_tx.try_send(nonce);
+                let _ = replies.try_send(Frame::Pong(nonce));
+            }
+            Frame::SshUpdate(ssh) => network.set_ssh(ip, session_id, ssh),
+            Frame::SshQuery(query) => {
+                let info = network.member_ssh(query.ip);
+                let _ = replies.try_send(Frame::SshReply(SshReply { query, info }));
             }
             other => {
                 debug!(%ip, ?other, "unexpected frame, closing");
@@ -575,7 +582,7 @@ async fn write_loop<W: AsyncWrite + Unpin>(
     mut writer: W,
     mut packets: tokio::sync::mpsc::Receiver<bytes::Bytes>,
     mut members: tokio::sync::watch::Receiver<Arc<Vec<crate::proto::Member>>>,
-    mut pongs: tokio::sync::mpsc::Receiver<u64>,
+    mut replies: tokio::sync::mpsc::Receiver<Frame>,
     network: Arc<Network>,
     traffic: Arc<Traffic>,
 ) {
@@ -587,7 +594,7 @@ async fn write_loop<W: AsyncWrite + Unpin>(
                 network.traffic().add_tx(packet.len());
                 Frame::Packet(packet)
             }
-            Some(nonce) = pongs.recv() => Frame::Pong(nonce),
+            Some(reply) = replies.recv() => reply,
             Ok(()) = members.changed() => Frame::Members((**members.borrow_and_update()).clone()),
             else => return,
         };

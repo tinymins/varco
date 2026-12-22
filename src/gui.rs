@@ -1,6 +1,7 @@
 //! The window. Holds no connection logic: it starts a backend and shows its state.
-use slint::{ComponentHandle, ModelRc, SharedString, Timer, TimerMode, VecModel};
+use slint::{ComponentHandle, Model, ModelRc, SharedString, Timer, TimerMode, VecModel};
 use std::cell::{Cell, RefCell};
+use std::net::Ipv4Addr;
 use std::rc::Rc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
@@ -11,6 +12,7 @@ use varco::core::error::FailReason;
 use varco::core::ssh::{self, store, SshService, SshState};
 use varco::credential::{compose, Credential};
 use varco::launch::{Launch, ResolvedTicket, Target};
+use varco::proto::MemberSsh;
 
 slint::include_modules!();
 
@@ -36,14 +38,14 @@ fn format_bytes(bytes: u64) -> String {
     }
 }
 
-fn traffic_line(total: u64, previous: u64, elapsed: Duration) -> SharedString {
+fn traffic_line(total: u64, previous: u64, elapsed: Duration, assist: bool) -> SharedString {
     let per_second = total.saturating_sub(previous) as f64 / elapsed.as_secs_f64().max(0.001);
-    format!(
-        "{}   {}/s",
-        format_bytes(total),
-        format_bytes(per_second as u64)
-    )
-    .into()
+    let rate = format!("{}/s", format_bytes(per_second as u64));
+    if assist {
+        rate.into()
+    } else {
+        format!("{}   {rate}", format_bytes(total)).into()
+    }
 }
 
 /// Reflects the key field. A key that fails here cannot be switched on.
@@ -103,6 +105,30 @@ fn turn_ssh_off(app: &App, runtime: &Handle, slot: &mut Option<SshService>) {
     app.set_ssh_fingerprint(SharedString::new());
 }
 
+fn member_clipboard(ip: Ipv4Addr, hostname: &str, ssh: Option<MemberSsh>) -> SharedString {
+    // Treat peer-provided names as untrusted even on comment lines: people
+    // paste the entire block into terminals with different comment rules.
+    let safe = |c: char| c.is_alphanumeric() || matches!(c, ' ' | '-' | '_' | '.');
+    let name = hostname.replace(|c| !safe(c), "_");
+    let mut text = format!("# IP {ip}\n# 主机名 {name}");
+    if let Some(info) = ssh {
+        let user = info.user.trim();
+        let target = if user.is_empty() || user.starts_with('-') || !user.chars().all(safe) {
+            // Varco authenticates by public key and ignores the login name.
+            ip.to_string()
+        } else if user.contains(' ') {
+            format!("\"{user}@{ip}\"")
+        } else {
+            format!("{user}@{ip}")
+        };
+        text.push_str(&format!(
+            "\n# SSH 授权公钥 {}\n# SSH 主机指纹 {}\nssh -p {} {target}",
+            info.authorized_key, info.host_fingerprint, info.port
+        ));
+    }
+    text.into()
+}
+
 struct Session {
     connection: Connection,
     /// The key this connection was started with: used, and never remembered.
@@ -112,105 +138,96 @@ struct Session {
     last_tick: Instant,
 }
 
+fn install_member_copy(
+    app: &App,
+    session: Rc<RefCell<Option<Session>>>,
+    ssh_service: Rc<RefCell<Option<SshService>>>,
+    runtime: Handle,
+) {
+    let weak = app.as_weak();
+    app.on_copy_member(move |member, request| {
+        let session = session.borrow();
+        let (Some(active), Ok(ip)) = (session.as_ref(), member.ip.parse::<Ipv4Addr>()) else {
+            return;
+        };
+        let connection = &active.connection;
+        if member.is_self {
+            let Some(app) = weak.upgrade() else { return };
+            let info =
+                ssh_service
+                    .borrow()
+                    .as_ref()
+                    .and_then(|service| match &*service.state.borrow() {
+                        SshState::Listening {
+                            ip: bound, user, ..
+                        } if *bound == ip => Some(MemberSsh {
+                            authorized_key: app.get_ssh_authorized_key().to_string(),
+                            host_fingerprint: service.host_fingerprint.clone(),
+                            user: user.clone(),
+                            port: ssh::PORT,
+                        }),
+                        _ => None,
+                    });
+            app.invoke_member_copy_ready(
+                request,
+                member.ip,
+                member_clipboard(ip, &member.hostname, info),
+            );
+            return;
+        }
+
+        let query = connection.member_ssh(ip);
+        let status = connection.status.clone();
+        let stop = connection.stop.clone();
+        let hostname = member.hostname.to_string();
+        let weak = weak.clone();
+        runtime.spawn(async move {
+            let info = query.await;
+            let _ = weak.upgrade_in_event_loop(move |app| {
+                let current = status.borrow();
+                if !*stop.borrow()
+                    && matches!(current.phase, Phase::Connected)
+                    && current
+                        .members
+                        .iter()
+                        .any(|m| m.ip == ip && m.hostname == hostname)
+                {
+                    app.invoke_member_copy_ready(
+                        request,
+                        ip.to_string().into(),
+                        member_clipboard(ip, &hostname, info),
+                    );
+                }
+            });
+        });
+    });
+}
+
 #[derive(Clone)]
 enum PendingRetry {
     Code(String),
     Ticket(ResolvedTicket),
 }
 
-fn describe_assist_failure(reason: &FailReason) -> (&'static str, &'static str, bool) {
-    match reason {
+fn show_assist_failure(app: &App, reason: &FailReason) {
+    let (title, retry) = match reason {
         FailReason::CodeUsed
         | FailReason::CodeExpired
         | FailReason::CredentialRejected
-        | FailReason::Removed => (
-            "本次协助已结束或链接已失效",
-            "如需继续排查问题，请联系工程师获取新的协助程序。",
-            false,
-        ),
-        FailReason::ServerUnreachable(_) | FailReason::Protocol(_) => (
-            "暂时无法连接技术支持服务",
-            "请检查当前网络连接，或联系工程师确认防火墙设置。",
-            true,
-        ),
-        FailReason::NoPrivilege => (
-            "需要系统授权才能启动诊断",
-            "请点击重新连接，并在系统授权弹窗中允许运行。",
-            true,
-        ),
-        FailReason::VersionMismatch => (
-            "协助程序版本需要更新",
-            "请联系工程师获取最新版本的协助程序。",
-            false,
-        ),
-        FailReason::PinMismatch => (
-            "当前网络环境存在连接拦截",
-            "为保障连接安全已中止，请尝试切换网络后再试。",
-            true,
-        ),
-        FailReason::NetworkFull => ("当前诊断通道繁忙", "请稍后重试，或联系工程师处理。", true),
-        FailReason::BadCredential | FailReason::DeviceFailed(_) => (
-            "未能启动诊断通道",
-            "请稍后重试，或联系工程师获取新的协助程序。",
-            true,
-        ),
-    }
+        | FailReason::Removed => ("协助已结束或链接已失效", false),
+        FailReason::VersionMismatch => ("协助程序需要更新", false),
+        FailReason::NoPrivilege => ("需要系统授权", true),
+        _ => ("连接失败", true),
+    };
+    set_assist_failure(app, title, retry);
 }
 
-fn set_assist_failure(app: &App, title: &str, detail: &str, can_retry: bool) {
+fn set_assist_failure(app: &App, title: &str, can_retry: bool) {
     app.set_assist_error_title(title.into());
-    app.set_assist_error_detail(detail.into());
     app.set_assist_can_retry(can_retry);
 }
 
-fn update_assist_status(app: &App, status: &Status, ssh_service: Option<&SshService>) {
-    match &status.phase {
-        Phase::Reconnecting { .. } => {
-            app.set_status_color(AMBER);
-            app.set_assist_heading("网络波动，正在自动重连…".into());
-            app.set_assist_detail("连接暂时中断，正在为您自动恢复诊断通道，请稍候…".into());
-            app.set_assist_hint("恢复过程中无需关闭或重启程序。".into());
-            app.set_assist_conn_state("正在自动重连…".into());
-        }
-        Phase::Connected => {
-            let ssh_state = ssh_service.map(|s| s.state.borrow().clone());
-            match ssh_state {
-                Some(SshState::Error(msg)) => {
-                    app.set_status_color(RED);
-                    app.set_assist_heading("诊断服务启动异常".into());
-                    app.set_assist_detail(
-                        format!("网络已接通，但本地诊断服务未能启动（{msg}）。").into(),
-                    );
-                    app.set_assist_hint("请结束协助后重新打开程序再试。".into());
-                }
-                Some(SshState::Listening { connections, .. }) if connections > 0 => {
-                    app.set_status_color(GREEN);
-                    app.set_assist_heading("问题调试中".into());
-                    app.set_assist_detail("一对一工程师正在帮您分析问题，请稍候…".into());
-                    app.set_assist_hint(
-                        "排查过程中请保持网络畅通，问题解决后可随时点击下方按钮结束。".into(),
-                    );
-                }
-                _ => {
-                    app.set_status_color(GREEN);
-                    app.set_assist_heading("诊断通道已就绪".into());
-                    app.set_assist_detail("已接通技术支持通道，工程师即将为您排查问题。".into());
-                    app.set_assist_hint(
-                        "请保持程序开启；点击右上角关闭会最小化到托盘，不会中断连接。".into(),
-                    );
-                }
-            }
-            let conn_state = match status.rtt_ms {
-                Some(ms) => format!("正常（{ms} ms）"),
-                None => "正常".to_owned(),
-            };
-            app.set_assist_conn_state(conn_state.into());
-        }
-        _ => {}
-    }
-}
-
-fn show_status(app: &App, status: &Status, ssh_service: Option<&SshService>) {
+fn show_status(app: &App, status: &Status) {
     match &status.phase {
         Phase::Connected => {
             app.set_status_text("已连接".into());
@@ -241,15 +258,15 @@ fn show_status(app: &App, status: &Status, ssh_service: Option<&SshService>) {
                 is_self: m.ip == net.ip,
             })
             .collect();
-        app.set_members(ModelRc::new(VecModel::from(rows)));
+        // Keep the button under the pointer alive across a refresh mid-click.
+        if !app.get_members().iter().eq(rows.iter().cloned()) {
+            app.set_members(ModelRc::new(VecModel::from(rows)));
+        }
     }
     app.set_latency(match status.rtt_ms {
         Some(ms) => format!("{ms} ms").into(),
         None => "—".into(),
     });
-    if app.get_assist_mode() {
-        update_assist_status(app, status, ssh_service);
-    }
 }
 
 fn tick(app: &App, slot: &mut Option<Session>, ssh_service: Option<&SshService>) {
@@ -263,8 +280,9 @@ fn tick(app: &App, slot: &mut Option<Session>, ssh_service: Option<&SshService>)
         counters.tx_bytes.load(Ordering::Relaxed),
         counters.rx_bytes.load(Ordering::Relaxed),
     );
-    app.set_upload(traffic_line(tx, session.last_tx, elapsed));
-    app.set_download(traffic_line(rx, session.last_rx, elapsed));
+    let assist = app.get_assist_mode();
+    app.set_upload(traffic_line(tx, session.last_tx, elapsed, assist));
+    app.set_download(traffic_line(rx, session.last_rx, elapsed, assist));
     session.last_tx = tx;
     session.last_rx = rx;
     session.last_tick = Instant::now();
@@ -273,13 +291,40 @@ fn tick(app: &App, slot: &mut Option<Session>, ssh_service: Option<&SshService>)
         Phase::Connecting => {}
         Phase::Connected | Phase::Reconnecting { .. } => {
             app.set_busy(false);
+            if assist {
+                let state = ssh_service.map(|s| s.state.borrow().clone());
+                if matches!(state, Some(SshState::Error(_)) | None) {
+                    // Without a working SSH server there is no assistance to offer.
+                    let _ = session.connection.stop.send(true);
+                    *slot = None;
+                    app.set_joined(false);
+                    set_assist_failure(app, "连接失败", true);
+                    return;
+                }
+                let reconnecting = matches!(status.phase, Phase::Reconnecting { .. });
+                let ready = !reconnecting
+                    && matches!(state,
+                    Some(SshState::Listening { ip, .. }) if status.net.as_ref().is_some_and(|n| n.ip == ip));
+                app.set_assist_ready(ready);
+                app.set_status_color(if ready { GREEN } else { AMBER });
+                app.set_status_text(
+                    if reconnecting {
+                        "重连中…"
+                    } else if ready {
+                        "已连接"
+                    } else {
+                        "连接中…"
+                    }
+                    .into(),
+                );
+            } else {
+                show_status(app, &status);
+            }
             app.set_joined(true);
-            show_status(app, &status, ssh_service);
         }
         Phase::Failed(reason) => {
-            if app.get_assist_mode() {
-                let (title, detail, can_retry) = describe_assist_failure(reason);
-                set_assist_failure(app, title, detail, can_retry);
+            if assist {
+                show_assist_failure(app, reason);
             } else {
                 app.set_error_text(reason.to_string().into());
             }
@@ -554,8 +599,7 @@ pub fn run(runtime: Handle, launch: &Launch) -> Result<(), slint::PlatformError>
                     );
                 }
                 Err(reason) => {
-                    let (title, detail, can_retry) = describe_assist_failure(&reason);
-                    set_assist_failure(&app, title, detail, can_retry);
+                    show_assist_failure(&app, &reason);
                     app.set_busy(false);
                     app.set_joined(false);
                 }
@@ -635,13 +679,15 @@ pub fn run(runtime: Handle, launch: &Launch) -> Result<(), slint::PlatformError>
             }
             Err(message) => {
                 if app.get_assist_mode() {
-                    set_assist_failure(&app, "未能启动诊断通道", &message, false);
+                    set_assist_failure(&app, "连接失败", false);
                 } else {
                     app.set_error_text(message.into());
                 }
             }
         }
     });
+
+    install_member_copy(&app, session.clone(), ssh_service.clone(), runtime.clone());
 
     let disconnect_session = session.clone();
     app.on_disconnect(move || {
@@ -666,12 +712,7 @@ pub fn run(runtime: Handle, launch: &Launch) -> Result<(), slint::PlatformError>
         }
         app.set_busy(false);
         app.set_joined(false);
-        set_assist_failure(
-            &app,
-            "连接已取消",
-            "如需继续排查问题，可点击下方按钮重新连接。",
-            true,
-        );
+        set_assist_failure(&app, "连接已取消", true);
     });
 
     let weak = app.as_weak();
@@ -809,19 +850,14 @@ pub fn run(runtime: Handle, launch: &Launch) -> Result<(), slint::PlatformError>
     if let Some(problem) = &launch.problem {
         if launch.preconfigured && (startup_is_assist || launch.ticket.is_some()) {
             app.set_assist_mode(true);
-            set_assist_failure(&app, "未能启动诊断通道", problem, false);
+            set_assist_failure(&app, "连接失败", false);
         } else {
             app.set_error_text(problem.as_str().into());
         }
     } else if !key_is_usable {
         if startup_is_assist {
             app.set_assist_mode(true);
-            set_assist_failure(
-                &app,
-                "未能启动诊断通道",
-                "启动配置里的公钥格式有误。",
-                false,
-            );
+            set_assist_failure(&app, "连接失败", false);
         } else {
             app.set_error_text("启动配置里的 SSH 公钥无效".into());
         }
@@ -835,8 +871,8 @@ pub fn run(runtime: Handle, launch: &Launch) -> Result<(), slint::PlatformError>
         begin_ticket_session(&app, &runtime, &attempt_gen, &ticket_tx, ticket.clone());
     }
 
-    // Closing the window only hides it: the connection carries on until the
-    // tray's quit.
+    // Some Linux desktops have no tray, so the compact support window must
+    // still offer a way to end assistance with its close button.
     let tray = Tray::new()?;
     let weak = app.as_weak();
     tray.on_show_window(move || {
@@ -847,8 +883,15 @@ pub fn run(runtime: Handle, launch: &Launch) -> Result<(), slint::PlatformError>
     tray.on_quit(|| {
         let _ = slint::quit_event_loop();
     });
-    app.window()
-        .on_close_requested(|| slint::CloseRequestResponse::HideWindow);
+    let weak = app.as_weak();
+    app.window().on_close_requested(move || {
+        if cfg!(target_os = "linux") {
+            if let Some(app) = weak.upgrade().filter(|app| app.get_assist_mode()) {
+                app.invoke_finish_assist();
+            }
+        }
+        slint::CloseRequestResponse::HideWindow
+    });
     app.show()?;
     tray.show()?;
     slint::run_event_loop_until_quit()?;

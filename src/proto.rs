@@ -22,6 +22,9 @@ const T_PONG: u8 = 6;
 const T_MEMBERS: u8 = 7;
 const T_REDEEM_TICKET: u8 = 8;
 const T_TICKET_REDEEMED: u8 = 9;
+const T_SSH_UPDATE: u8 = 10;
+const T_SSH_QUERY: u8 = 11;
+const T_SSH_REPLY: u8 = 12;
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Hello {
@@ -53,6 +56,16 @@ pub struct Welcome {
     pub mtu: u16,
 }
 
+/// Older clients ignore the extra JSON field. Older servers omit it and
+/// would disconnect us if we sent any of the SSH directory frames.
+#[derive(Serialize, Deserialize)]
+struct WelcomeOptions {
+    #[serde(flatten)]
+    welcome: Welcome,
+    #[serde(default)]
+    member_ssh: bool,
+}
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 pub enum RejectReason {
     InvalidCredential,
@@ -70,15 +83,39 @@ pub struct Member {
     pub ip: Ipv4Addr,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MemberSsh {
+    pub authorized_key: String,
+    pub host_fingerprint: String,
+    pub user: String,
+    pub port: u16,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SshQuery {
+    pub ip: Ipv4Addr,
+    pub id: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SshReply {
+    pub query: SshQuery,
+    pub info: Option<MemberSsh>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Frame {
     Hello(Hello),
     Welcome(Welcome),
+    LegacyWelcome(Welcome),
     Reject(RejectReason),
     Packet(Bytes),
     Ping(u64),
     Pong(u64),
     Members(Vec<Member>),
+    SshUpdate(Option<MemberSsh>),
+    SshQuery(SshQuery),
+    SshReply(SshReply),
     RedeemTicket(RedeemTicket),
     TicketRedeemed(TicketRedeemed),
 }
@@ -120,9 +157,19 @@ impl Frame {
     pub fn encode(&self) -> io::Result<BytesMut> {
         let (kind, json): (u8, Option<Vec<u8>>) = match self {
             Frame::Hello(v) => (T_HELLO, Some(serde_json::to_vec(v)?)),
-            Frame::Welcome(v) => (T_WELCOME, Some(serde_json::to_vec(v)?)),
+            Frame::Welcome(v) => (
+                T_WELCOME,
+                Some(serde_json::to_vec(&WelcomeOptions {
+                    welcome: v.clone(),
+                    member_ssh: true,
+                })?),
+            ),
+            Frame::LegacyWelcome(v) => (T_WELCOME, Some(serde_json::to_vec(v)?)),
             Frame::Reject(v) => (T_REJECT, Some(serde_json::to_vec(v)?)),
             Frame::Members(v) => (T_MEMBERS, Some(serde_json::to_vec(v)?)),
+            Frame::SshUpdate(v) => (T_SSH_UPDATE, Some(serde_json::to_vec(v)?)),
+            Frame::SshQuery(v) => (T_SSH_QUERY, Some(serde_json::to_vec(v)?)),
+            Frame::SshReply(v) => (T_SSH_REPLY, Some(serde_json::to_vec(v)?)),
             Frame::RedeemTicket(v) => (T_REDEEM_TICKET, Some(serde_json::to_vec(v)?)),
             Frame::TicketRedeemed(v) => (T_TICKET_REDEEMED, Some(serde_json::to_vec(v)?)),
             Frame::Packet(_) => (T_PACKET, None),
@@ -155,9 +202,19 @@ impl Frame {
         }
         Ok(match kind {
             T_HELLO => Frame::Hello(serde_json::from_slice(&body)?),
-            T_WELCOME => Frame::Welcome(serde_json::from_slice(&body)?),
+            T_WELCOME => {
+                let options: WelcomeOptions = serde_json::from_slice(&body)?;
+                if options.member_ssh {
+                    Frame::Welcome(options.welcome)
+                } else {
+                    Frame::LegacyWelcome(options.welcome)
+                }
+            }
             T_REJECT => Frame::Reject(serde_json::from_slice(&body)?),
             T_MEMBERS => Frame::Members(serde_json::from_slice(&body)?),
+            T_SSH_UPDATE => Frame::SshUpdate(serde_json::from_slice(&body)?),
+            T_SSH_QUERY => Frame::SshQuery(serde_json::from_slice(&body)?),
+            T_SSH_REPLY => Frame::SshReply(serde_json::from_slice(&body)?),
             T_PACKET => Frame::Packet(body),
             T_PING => Frame::Ping(nonce(&body)?),
             T_PONG => Frame::Pong(nonce(&body)?),

@@ -1,7 +1,7 @@
 //! Membership, address allocation and the forwarding rule. Holds no socket I/O, so
 //! the security-relevant logic can be tested directly.
 use super::store::{client_key, Ban, BanTarget, ChangeError, Store, Workspace, WorkspaceId};
-use crate::proto::{ipv4_endpoints, Member, RejectReason};
+use crate::proto::{ipv4_endpoints, Member, MemberSsh, RejectReason};
 use bytes::Bytes;
 use ipnet::Ipv4Net;
 use std::collections::HashMap;
@@ -40,6 +40,7 @@ impl Traffic {
 
 struct Live {
     session_id: u64,
+    ssh: Option<MemberSsh>,
     tx: mpsc::Sender<Bytes>,
     kick: Arc<Notify>,
     traffic: Arc<Traffic>,
@@ -162,6 +163,31 @@ impl Network {
 
     pub fn traffic(&self) -> &Traffic {
         &self.traffic
+    }
+
+    /// Scope the advertisement to the active connection, never the IP lease.
+    pub(super) fn set_ssh(&self, ip: Ipv4Addr, session_id: u64, ssh: Option<MemberSsh>) {
+        let ssh = ssh.filter(MemberSsh::valid);
+        let mut state = self.state.lock().expect("hub lock poisoned");
+        let state = &mut *state;
+        let Some(id) = state.by_ip.get(&ip) else {
+            return;
+        };
+        if let Some(live) = state
+            .leases
+            .get_mut(id)
+            .and_then(|lease| lease.live.as_mut())
+        {
+            if live.session_id == session_id {
+                live.ssh = ssh;
+            }
+        }
+    }
+
+    pub(super) fn member_ssh(&self, ip: Ipv4Addr) -> Option<MemberSsh> {
+        let state = self.state.lock().expect("hub lock poisoned");
+        let id = state.by_ip.get(&ip)?;
+        state.leases.get(id)?.live.as_ref()?.ssh.clone()
     }
 
     fn name(&self) -> String {
@@ -352,6 +378,7 @@ impl Hub {
         let session_id = state.next_session;
         let live = Live {
             session_id,
+            ssh: None,
             tx,
             kick: kick.clone(),
             traffic: traffic.clone(),

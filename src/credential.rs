@@ -254,7 +254,8 @@ impl Credential {
     }
 
     /// Lets whoever holds the matching private key log in. Replaces any key
-    /// already in the Code. The server never sees this, so no restart is needed.
+    /// already in the Code. A listening client advertises this public key to
+    /// relays that support member SSH queries.
     pub fn with_ssh_pubkey(mut self, mut key: PublicKey) -> Self {
         key.set_comment("");
         self.ssh_pubkey = Some(key);

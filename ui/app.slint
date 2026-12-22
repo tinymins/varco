@@ -33,11 +33,11 @@ export component Tray inherits SystemTrayIcon {
 }
 
 export component App inherits Window {
-    title: "varco";
+    title: root.assist-mode ? "varco · 远程协助" : "varco";
     icon: @image-url("../assets/icon/varco.png");
     preferred-width: 440px;
     min-width: 340px;
-    preferred-height: 640px;
+    preferred-height: root.assist-mode ? 300px : 640px;
     min-height: 300px;
     default-font-family: "Noto Sans SC";
     default-font-size: 14px;
@@ -53,14 +53,9 @@ export component App inherits Window {
     // Which screen: false is the code entry, true is the joined network.
     in property <bool> joined;
     in property <bool> busy;
-    // Dedicated reassuring view for 1-on-1 remote diagnostics / quick support.
     in-out property <bool> assist-mode;
-    in property <string> assist-heading;
-    in property <string> assist-detail;
-    in property <string> assist-hint;
-    in property <string> assist-conn-state;
+    in property <bool> assist-ready;
     in property <string> assist-error-title;
-    in property <string> assist-error-detail;
     in property <bool> assist-can-retry;
 
     in property <string> status-text;
@@ -101,6 +96,7 @@ export component App inherits Window {
     callback compose-opened();
     callback compose-edited();
     callback disconnect();
+    callback copy-member(MemberRow, int);
     callback cancel-assist();
     callback retry-assist();
     callback finish-assist();
@@ -116,6 +112,35 @@ export component App inherits Window {
         interval: 1500ms;
         running: root.copied;
         triggered => { root.copied = false; }
+    }
+
+    // A late lookup must never overwrite a newer copy or outlive its session.
+    property <int> copy-request;
+    property <string> copied-member;
+    function cancel-member-copy() {
+        root.copy-request += 1;
+        root.copied-member = "";
+    }
+    changed joined => { root.cancel-member-copy(); }
+
+    member-timer := Timer {
+        interval: 1500ms;
+        running: root.copied-member != "";
+        triggered => { root.copied-member = ""; }
+    }
+
+    public function member-copy-ready(request: int, ip: string, content: string) {
+        if root.joined && request == root.copy-request {
+            member-clipboard.text = content;
+            member-clipboard.select-all();
+            member-clipboard.copy();
+            root.copied-member = ip;
+        }
+    }
+
+    member-clipboard := TextInput {
+        visible: false;
+        width: 0; height: 0;
     }
 
     // Slint has no clipboard API; this hidden input provides one.
@@ -139,101 +164,29 @@ export component App inherits Window {
             + "\n" + root.ssh-command;
     }
 
-    // ---- Quick Support / 1-on-1 Diagnostics View ----
-    if root.assist-mode && !root.show-about && !root.show-compose: VerticalLayout {
+    // ---- Quick Support ----
+    if root.assist-mode: VerticalLayout {
         padding: 28px;
-        spacing: 16px;
+        spacing: 12px;
         alignment: center;
-
-        if root.busy && !root.joined: VerticalLayout {
-            spacing: 12px;
-            Text {
-                text: "正在连接技术支持…";
-                font-size: 20px;
-                font-weight: 600;
-            }
-            Text {
-                text: "正在建立一对一诊断通道，请稍候";
-                color: #666;
-                wrap: word-wrap;
-            }
-            Rectangle { height: 4px; }
-            Button {
-                text: "取消";
-                clicked => { root.cancel-assist(); }
-            }
+        Text {
+            text: root.joined ? "● " + root.status-text : root.busy ? "连接中…" : root.assist-error-title;
+            color: root.joined ? root.status-color : root.busy ? #b54708 : #b42318;
+            horizontal-alignment: center;
+            font-size: 20px;
+            font-weight: 600;
         }
-
-        if root.joined: VerticalLayout {
-            spacing: 14px;
-            Text {
-                text: "● " + root.assist-heading;
-                color: root.status-color;
-                font-size: 20px;
-                font-weight: 600;
-                wrap: word-wrap;
-            }
-            Text {
-                text: root.assist-detail;
-                color: #222;
-                font-size: 15px;
-                wrap: word-wrap;
-            }
-            if root.assist-hint != "": Text {
-                text: root.assist-hint;
-                color: #666;
-                font-size: 12px;
-                wrap: word-wrap;
-            }
-            Rectangle {
-                background: #f2f3f5;
-                border-radius: 8px;
-                VerticalLayout {
-                    padding: 14px;
-                    spacing: 10px;
-                    HorizontalLayout {
-                        spacing: 12px;
-                        Text { text: "诊断编号"; width: 64px; color: #666; vertical-alignment: center; }
-                        Text { text: root.ip; font-weight: 600; vertical-alignment: center; }
-                        Button {
-                            text: root.copied ? "已复制" : "复制";
-                            clicked => {
-                                clipboard.select-all();
-                                clipboard.copy();
-                                root.copied = true;
-                            }
-                        }
-                        Rectangle { horizontal-stretch: 1; }
-                    }
-                    HorizontalLayout {
-                        spacing: 12px;
-                        Text { text: "连接状态"; width: 64px; color: #666; vertical-alignment: center; }
-                        Text { text: root.assist-conn-state; horizontal-stretch: 1; overflow: elide; vertical-alignment: center; }
-                    }
-                }
-            }
-            Rectangle { height: 4px; }
-            Button {
-                text: "结束协助";
-                clicked => { root.finish-assist(); }
-            }
+        if root.joined && root.assist-ready: VerticalLayout {
+            spacing: 8px;
+            Text { text: "↑ " + root.upload; horizontal-alignment: center; font-size: 16px; }
+            Text { text: "↓ " + root.download; horizontal-alignment: center; font-size: 16px; }
         }
-
+        if root.busy || (root.joined && !root.assist-ready): Button {
+            text: "取消";
+            clicked => { root.cancel-assist(); }
+        }
         if !root.busy && !root.joined: VerticalLayout {
             spacing: 12px;
-            Text {
-                text: root.assist-error-title;
-                font-size: 19px;
-                font-weight: 600;
-                color: #222;
-                wrap: word-wrap;
-            }
-            Text {
-                text: root.assist-error-detail;
-                color: #666;
-                wrap: word-wrap;
-            }
-            Rectangle { height: 4px; }
             if root.assist-can-retry: Button {
                 text: "重新连接";
                 primary: true;
@@ -360,6 +313,7 @@ export component App inherits Window {
                     Button {
                         text: root.copied ? "已复制" : "复制";
                         clicked => {
+                            root.cancel-member-copy();
                             clipboard.select-all();
                             clipboard.copy();
                             root.copied = true;
@@ -372,9 +326,18 @@ export component App inherits Window {
                 Row { label: "上行"; value: root.upload; }
                 Row { label: "下行"; value: root.download; }
                 Text { text: "在线成员"; color: #666; }
-                for member in root.members: Row {
-                    label: member.is-self ? "本机" : "";
-                    value: member.ip + "   " + member.hostname;
+                for member in root.members: HorizontalLayout {
+                    spacing: 8px;
+                    Text { text: member.is-self ? "本机" : ""; width: 40px; color: #666; vertical-alignment: center; }
+                    Text { text: member.ip; vertical-alignment: center; }
+                    Text { text: member.hostname; horizontal-stretch: 1; overflow: elide; vertical-alignment: center; }
+                    Button {
+                        text: root.copied-member == member.ip ? "已复制" : "复制";
+                        clicked => {
+                            root.cancel-member-copy();
+                            root.copy-member(member, root.copy-request);
+                        }
+                    }
                 }
 
                 Rectangle { height: 1px; background: #e2e2e2; }
@@ -417,6 +380,7 @@ export component App inherits Window {
                     Button {
                         text: "复制";
                         clicked => {
+                            root.cancel-member-copy();
                             ssh-clipboard.select-all();
                             ssh-clipboard.copy();
                         }
@@ -441,7 +405,7 @@ export component App inherits Window {
         Button { text: "返回"; clicked => { root.show-about = false; } }
     }
 
-    if !root.show-about: TouchArea {
+    if !root.assist-mode && !root.show-about: TouchArea {
         x: root.width - 52px;
         y: 6px;
         width: 44px;

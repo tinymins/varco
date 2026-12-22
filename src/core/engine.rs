@@ -1,12 +1,12 @@
 //! Connect, keep alive and reconnect. The virtual NIC sits behind [`Device`] so
 //! everything here can be tested over real TLS without root.
 use super::error::FailReason;
-use super::ssh::{store as ssh_store, ListenSource};
+use super::ssh::{self, store as ssh_store, ListenSource, SshService, SshState};
 use crate::credential::{decode_secret, encode_secret, Credential, Pin};
 use crate::embed::TicketId;
 use crate::proto::{
-    ipv4_endpoints, read_frame, write_frame, Frame, Hello, Member, RedeemTicket, RejectReason,
-    Welcome, MAX_SERVER_FRAME, VERSION,
+    ipv4_endpoints, read_frame, write_frame, Frame, Hello, Member, MemberSsh, RedeemTicket,
+    RejectReason, SshQuery, SshReply, Welcome, MAX_SERVER_FRAME, VERSION,
 };
 use crate::tls;
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD as B64, Engine};
@@ -88,6 +88,8 @@ pub struct Status {
     pub net: Option<NetInfo>,
     pub members: Vec<Member>,
     pub rtt_ms: Option<u64>,
+    pub(crate) member_ssh: bool,
+    pub(crate) ssh_reply: Option<Box<SshReply>>,
 }
 
 impl Default for Status {
@@ -97,6 +99,101 @@ impl Default for Status {
             net: None,
             members: Vec::new(),
             rtt_ms: None,
+            member_ssh: false,
+            ssh_reply: None,
+        }
+    }
+}
+
+/// The current listener survives a relay reconnect. Clipboard requests do not.
+#[derive(Clone, Default)]
+pub(crate) struct Directory {
+    listener: watch::Sender<Option<Listener>>,
+    query: watch::Sender<Option<SshQuery>>,
+}
+
+#[derive(Clone)]
+struct Listener {
+    authorized_key: String,
+    host_fingerprint: String,
+    state: watch::Receiver<SshState>,
+}
+
+impl Directory {
+    pub(crate) fn advertise(&self, authorized_key: String, service: &SshService) {
+        self.listener.send_replace(Some(Listener {
+            authorized_key,
+            host_fingerprint: service.host_fingerprint.clone(),
+            state: service.state.clone(),
+        }));
+    }
+
+    pub(crate) fn query(&self, query: SshQuery) {
+        let _ = self.query.send(Some(query));
+    }
+
+    fn subscribe(&self, ip: Ipv4Addr) -> DirectorySession {
+        let mut listener = self.listener.subscribe();
+        listener.mark_changed();
+        DirectorySession {
+            ip,
+            listener,
+            current: None,
+            last: None,
+            query: self.query.subscribe(),
+        }
+    }
+}
+
+struct DirectorySession {
+    ip: Ipv4Addr,
+    listener: watch::Receiver<Option<Listener>>,
+    current: Option<Listener>,
+    last: Option<MemberSsh>,
+    query: watch::Receiver<Option<SshQuery>>,
+}
+
+impl DirectorySession {
+    async fn next(&mut self) -> Frame {
+        loop {
+            tokio::select! {
+                Ok(()) = self.query.changed() => {
+                    if let Some(query) = *self.query.borrow_and_update() {
+                        return Frame::SshQuery(query);
+                    }
+                }
+                Ok(()) = self.listener.changed() => {
+                    self.current = self.listener.borrow_and_update().clone();
+                }
+                closed = async { self.current.as_mut().unwrap().state.changed().await },
+                    if self.current.is_some() => {
+                    if closed.is_err() {
+                        self.current = None;
+                    }
+                }
+                // The directory may be dropped before the writer is cancelled.
+                else => return std::future::pending().await,
+            }
+            let info = self
+                .current
+                .as_mut()
+                .and_then(|listener| {
+                    let state = listener.state.borrow_and_update();
+                    let SshState::Listening { ip, user, .. } = &*state else {
+                        return None;
+                    };
+                    (*ip == self.ip).then(|| MemberSsh {
+                        authorized_key: listener.authorized_key.clone(),
+                        host_fingerprint: listener.host_fingerprint.clone(),
+                        user: user.clone(),
+                        port: ssh::PORT,
+                    })
+                })
+                .filter(MemberSsh::valid);
+            if self.last != info {
+                self.last = info.clone();
+                return Frame::SshUpdate(info);
+            }
         }
     }
 }
@@ -134,7 +231,28 @@ pub async fn run<F: DeviceFactory>(
     factory: F,
     status: watch::Sender<Status>,
     counters: Arc<Counters>,
+    stop: watch::Receiver<bool>,
+) {
+    run_with_directory(
+        credential,
+        hostname,
+        factory,
+        status,
+        counters,
+        stop,
+        Directory::default(),
+    )
+    .await
+}
+
+pub(super) async fn run_with_directory<F: DeviceFactory>(
+    credential: Credential,
+    hostname: String,
+    factory: F,
+    status: watch::Sender<Status>,
+    counters: Arc<Counters>,
     mut stop: watch::Receiver<bool>,
+    directory: Directory,
 ) {
     let client_id = new_client_id();
     let device_id = super::device::device_id();
@@ -151,7 +269,7 @@ pub async fn run<F: DeviceFactory>(
         };
 
         let error = match connected {
-            Ok((stream, welcome)) => {
+            Ok((stream, welcome, member_ssh)) => {
                 let net = NetInfo {
                     network: welcome.network,
                     ip: welcome.ip,
@@ -178,14 +296,16 @@ pub async fn run<F: DeviceFactory>(
                 };
                 joined_before = true;
                 current = Some(net.clone());
+                let queries = member_ssh.then(|| directory.subscribe(net.ip));
                 info!(ip = %net.ip, network = %net.network, "joined");
                 status.send_modify(|s| {
                     s.phase = Phase::Connected;
                     s.net = Some(net.clone());
+                    s.member_ssh = member_ssh;
                 });
                 let started = Instant::now();
                 let ended = tokio::select! {
-                    ended = run_session(stream, dev, &net, &status, &counters) => ended,
+                    ended = run_session(stream, dev, &net, &status, &counters, queries) => ended,
                     _ = stop.changed() => break,
                 };
                 if started.elapsed() >= STABLE_SESSION {
@@ -195,7 +315,11 @@ pub async fn run<F: DeviceFactory>(
                     // Recreate the NIC on the next pass; adapters can vanish across sleep.
                     device = None;
                 }
-                status.send_modify(|s| s.rtt_ms = None);
+                status.send_modify(|s| {
+                    s.rtt_ms = None;
+                    s.member_ssh = false;
+                    s.ssh_reply = None;
+                });
                 let (SessionEnd::Network(detail) | SessionEnd::Device(detail)) = ended;
                 warn!(%detail, "session ended");
                 detail
@@ -322,7 +446,7 @@ async fn connect(
     device_id: Option<&str>,
     hostname: &str,
     prev_ip: Option<Ipv4Addr>,
-) -> Result<(ClientTls, Welcome), FailReason> {
+) -> Result<(ClientTls, Welcome, bool), FailReason> {
     // The secret is only written after this has verified the pinned key.
     let mut stream = connect_tls(&credential.server, credential.pin).await?;
 
@@ -342,12 +466,13 @@ async fn connect(
         .await
         .map_err(|_| FailReason::Protocol("等待服务器响应超时".to_owned()))?
         .map_err(protocol)?;
+    let member_ssh = matches!(reply, Frame::Welcome(_));
     match reply {
-        Frame::Welcome(welcome) => {
+        Frame::Welcome(welcome) | Frame::LegacyWelcome(welcome) => {
             if Ipv4Net::new(welcome.ip, welcome.prefix).is_err() {
                 return Err(FailReason::Protocol("服务器下发的网段无效".to_owned()));
             }
-            Ok((stream, welcome))
+            Ok((stream, welcome, member_ssh))
         }
         Frame::Reject(reason) => Err(map_reject(reason)),
         _ => Err(FailReason::Protocol("服务器响应不符合协议".to_owned())),
@@ -365,6 +490,7 @@ async fn run_session<S, D>(
     net: &NetInfo,
     status: &watch::Sender<Status>,
     counters: &Arc<Counters>,
+    queries: Option<DirectorySession>,
 ) -> SessionEnd
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -380,7 +506,7 @@ where
         out_tx,
         counters.clone(),
     ));
-    tasks.spawn(write_loop(writer, out_rx, origin));
+    tasks.spawn(write_loop(writer, out_rx, origin, queries));
     tasks.spawn(read_loop(
         reader,
         device,
@@ -430,11 +556,13 @@ async fn write_loop<W: AsyncWrite + Unpin>(
     mut writer: W,
     mut out: mpsc::Receiver<Bytes>,
     origin: Instant,
+    mut queries: Option<DirectorySession>,
 ) -> SessionEnd {
     let mut heartbeat = tokio::time::interval(HEARTBEAT);
     loop {
         let frame = tokio::select! {
             _ = heartbeat.tick() => Frame::Ping(origin.elapsed().as_millis() as u64),
+            frame = async { queries.as_mut().unwrap().next().await }, if queries.is_some() => frame,
             packet = out.recv() => match packet {
                 Some(packet) => Frame::Packet(packet),
                 None => return SessionEnd::Network("device pump stopped".to_owned()),
@@ -483,6 +611,10 @@ async fn read_loop<R: AsyncRead + Unpin, D: Device>(
                 });
             }
             Frame::Members(members) => status.send_modify(|s| s.members = members),
+            Frame::SshReply(mut reply) => {
+                reply.info = reply.info.filter(MemberSsh::valid);
+                status.send_modify(|s| s.ssh_reply = Some(Box::new(reply)));
+            }
             other => return SessionEnd::Network(format!("unexpected frame: {other:?}")),
         }
     }

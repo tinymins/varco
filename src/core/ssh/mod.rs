@@ -11,6 +11,7 @@ pub mod store;
 
 use super::engine::Status;
 use super::netstack::{MeshEndpoint, MeshListener};
+use crate::proto::MemberSsh;
 use anyhow::Result;
 use ipnet::Ipv4Net;
 use russh::keys::{PrivateKey, PublicKey};
@@ -29,6 +30,35 @@ use tokio::sync::{watch, Semaphore};
 use tracing::{debug, info, warn};
 
 pub const PORT: u16 = 2222;
+
+impl MemberSsh {
+    /// Only canonical public data may be put into another member's clipboard.
+    pub(crate) fn valid(&self) -> bool {
+        use russh::keys::ssh_key::Fingerprint;
+
+        // Bound even escaped JSON below MAX_CLIENT_FRAME (4 KiB).
+        if self.port != PORT
+            || self.user.is_empty()
+            || self.user.len() > 256
+            || self.user.chars().any(char::is_control)
+            || self.authorized_key.len() > 3072
+            || !self
+                .authorized_key
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b" -_@.+/=".contains(&b))
+            || !matches!(self.host_fingerprint.parse(), Ok(Fingerprint::Sha256(_)))
+        {
+            return false;
+        }
+        let Ok(mut key) = store::parse_public_key(&self.authorized_key) else {
+            return false;
+        };
+        key.set_comment("");
+        key.to_openssh()
+            .is_ok_and(|text| text == self.authorized_key)
+    }
+}
+
 pub(crate) const MAX_CONNECTIONS: usize = 8;
 const AUTH_TIMEOUT: Duration = Duration::from_secs(30);
 /// A polite goodbye may have nowhere to go if the network has already gone.
