@@ -1,7 +1,7 @@
 "use strict";
 // The public download page: every client this server carries, with the one for this
-// computer up front. When opened with `#varco://…`, serves pre-configured quick-support
-// packages without sending the raw Code in any URL path or query string.
+// computer up front. When opened with `?id=<ticket>` (or legacy `#varco://…`), serves
+// pre-configured quick-support packages using short revocable ticket IDs.
 
 const ROWS = [
   { os: "windows", name: "Windows", note: "双击运行，同意系统授权即可连接" },
@@ -31,10 +31,13 @@ function guessCpu(os) {
   return "x64";
 }
 
-function readFragmentCode() {
+function readAssistQuery() {
+  const id = new URLSearchParams(location.search).get("id")?.trim();
+  if (id) return { ticket: id };
   try {
     const raw = decodeURIComponent(location.hash.replace(/^#/, "")).trim();
-    return raw.startsWith("varco://") ? raw : null;
+    if (!raw) return null;
+    return raw.startsWith("varco://") ? { code: raw } : { ticket: raw };
   } catch {
     return null;
   }
@@ -120,11 +123,11 @@ function draw(catalog, os, cpu, assist) {
       el("a", { href: site, target: "_blank", rel: "noopener noreferrer" }, "官网和使用说明 ↗"))));
 }
 
-async function prepareAssist(code) {
+async function prepareAssist(payload) {
   const response = await fetch("api/downloads/prepare", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ code }),
+    body: JSON.stringify(payload),
   });
   const body = await response.json().catch(() => ({}));
   if (!response.ok) return { error: body.error || ("请求失败（" + response.status + "）") };
@@ -132,10 +135,10 @@ async function prepareAssist(code) {
 }
 
 async function start() {
-  const code = readFragmentCode();
+  const query = readAssistQuery();
   const [catalogResponse, assist] = await Promise.all([
     fetch("api/downloads"),
-    code ? prepareAssist(code) : Promise.resolve(null),
+    query ? prepareAssist(query) : Promise.resolve(null),
   ]);
   if (!catalogResponse.ok) throw new Error("请求失败（" + catalogResponse.status + "）");
   const catalog = await catalogResponse.json();

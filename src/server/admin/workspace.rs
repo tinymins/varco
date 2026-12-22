@@ -6,13 +6,14 @@ use crate::core::ssh::store as ssh_store;
 use crate::credential::Credential;
 use crate::server::hub::{MemberView, NetworkStats};
 use crate::server::store::{
-    parse_duration, parse_ip_target, unix_now, AdminView, AuditEntry, Ban, BanTarget, CodeLimits,
-    CodeRecord, ConnectionRecord, Kicked, Page, Role, SshKey, TokenInfo, UserId, Workspace,
-    WorkspaceId, SETTING_PUBLIC_ADDR, SETTING_PUBLIC_IP,
+    parse_duration, parse_ip_target, unix_now, AdminView, AdmitError, AuditEntry, Ban, BanTarget,
+    CodeLimits, CodeRecord, ConnectionRecord, Kicked, Page, Role, SshKey, Store, TokenInfo, UserId,
+    Workspace, WorkspaceId, SETTING_PUBLIC_ADDR, SETTING_PUBLIC_IP,
 };
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::Json;
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD as B64, Engine};
 use serde::{Deserialize, Serialize};
 use std::net::IpAddr;
 use std::sync::Arc;
@@ -221,6 +222,7 @@ pub struct KeyedCode {
     name: String,
     fingerprint: String,
     code: String,
+    ticket: Option<String>,
 }
 
 /// The same Codes pointing straight at an IP, for machines whose DNS is broken.
@@ -228,6 +230,7 @@ pub struct KeyedCode {
 pub struct IpCopies {
     address: String,
     code: String,
+    ticket: Option<String>,
     keyed: Vec<KeyedCode>,
 }
 
@@ -237,6 +240,7 @@ pub struct IpCopies {
 pub struct CodeCopies {
     server: String,
     code: String,
+    ticket: Option<String>,
     keyed: Vec<KeyedCode>,
     /// Absent when the address already is an IP, or none could be found.
     ip: Option<IpCopies>,
@@ -244,14 +248,43 @@ pub struct CodeCopies {
     ip_error: Option<String>,
 }
 
-fn keyed_codes(credential: &Credential, keys: &[SshKey]) -> ApiResult<Vec<KeyedCode>> {
+fn ticket_for(
+    store: &Store,
+    credential: &Credential,
+    default_addr: &str,
+    now: u64,
+) -> ApiResult<Option<String>> {
+    let server_override = (credential.server != default_addr).then_some(credential.server.as_str());
+    let ssh_pubkey = credential.ssh_pubkey_text();
+    match store.ensure_assist_ticket(
+        &credential.secret,
+        ssh_pubkey.as_deref(),
+        server_override,
+        now,
+    ) {
+        Ok(Some(ticket)) => Ok(Some(B64.encode(ticket))),
+        Ok(None) | Err(AdmitError::Reject(_)) => Ok(None),
+        Err(AdmitError::Db(detail)) => Err(internal(detail)),
+    }
+}
+
+fn keyed_codes(
+    store: &Store,
+    credential: &Credential,
+    default_addr: &str,
+    keys: &[SshKey],
+    now: u64,
+) -> ApiResult<Vec<KeyedCode>> {
     keys.iter()
         .map(|key| {
             let parsed = ssh_store::parse_public_key(&key.public_key).map_err(internal)?;
+            let joint = credential.clone().with_ssh_pubkey(parsed);
+            let ticket = ticket_for(store, &joint, default_addr, now)?;
             Ok(KeyedCode {
                 name: key.name.clone(),
                 fingerprint: key.fingerprint.clone(),
-                code: credential.clone().with_ssh_pubkey(parsed).encode(),
+                code: joint.encode(),
+                ticket,
             })
         })
         .collect()
@@ -290,6 +323,7 @@ pub async fn code_copies(
 ) -> ApiResult<Json<CodeCopies>> {
     let id = scoped.workspace.id;
     let store = console.store();
+    let now = unix_now();
     // The address as it is now, so a Code copied after it changed still connects.
     let credential = Credential {
         server: public_addr(&console)?,
@@ -297,11 +331,13 @@ pub async fn code_copies(
         secret: store.code_secret(id, &code)?,
         ssh_pubkey: None,
     };
+    let default_addr = credential.server.clone();
     let keys = match scoped.actor.user {
         Some(user) => store.ssh_keys(user)?,
         None => Vec::new(),
     };
-    let keyed = keyed_codes(&credential, &keys)?;
+    let ticket = ticket_for(store, &credential, &default_addr, now)?;
+    let keyed = keyed_codes(store, &credential, &default_addr, &keys, now)?;
     let configured = store.setting(SETTING_PUBLIC_IP)?;
     let (ip, ip_error) = match direct_ip(&credential.server, configured).await {
         Ok(None) => (None, None),
@@ -314,7 +350,8 @@ pub async fn code_copies(
             let copies = IpCopies {
                 address: direct.server.clone(),
                 code: direct.encode(),
-                keyed: keyed_codes(&direct, &keys)?,
+                ticket: ticket_for(store, &direct, &default_addr, now)?,
+                keyed: keyed_codes(store, &direct, &default_addr, &keys, now)?,
             };
             (Some(copies), None)
         }
@@ -323,6 +360,7 @@ pub async fn code_copies(
     Ok(Json(CodeCopies {
         code: credential.encode(),
         server: credential.server,
+        ticket,
         keyed,
         ip,
         ip_error,

@@ -160,7 +160,10 @@ pub async fn download(
 
 #[derive(Deserialize)]
 pub struct PrepareAssist {
-    code: String,
+    #[serde(default)]
+    code: Option<String>,
+    #[serde(default)]
+    ticket: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -183,14 +186,56 @@ fn map_ticket_admit_error(err: AdmitError) -> ApiError {
     }
 }
 
-/// Validates a `varco://` Code belonging to this server and returns its reusable short
-/// ticket ID, so subsequent `<a href>` downloads stream natively without putting the
-/// raw `varco://` secret in any URL path or access log.
+/// Validates either a short assist ticket ID (`?id=<ticket>`) or a legacy `#varco://`
+/// Code belonging to this server and returns its reusable short ticket ID, so subsequent
+/// `<a href>` downloads stream natively without putting raw `varco://` secrets in URLs.
 pub async fn prepare_assist(
     State(console): State<Arc<Console>>,
     Json(body): Json<PrepareAssist>,
 ) -> ApiResult<Json<PreparedAssist>> {
-    let cred = Credential::parse(&body.code)
+    if let Some(raw_ticket) = body
+        .ticket
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let ticket_id: TicketId = B64
+            .decode(raw_ticket)
+            .ok()
+            .and_then(|raw| raw.try_into().ok())
+            .ok_or_else(|| ApiError::bad_request("协助链接格式不正确，请检查链接是否完整"))?;
+        let record = console
+            .store()
+            .redeem_assist_ticket(&ticket_id, unix_now())
+            .map_err(map_ticket_admit_error)?
+            .ok_or_else(|| {
+                ApiError::new(
+                    StatusCode::NOT_FOUND,
+                    "本次协助已结束或链接已失效，请联系工程师获取新的链接",
+                )
+            })?;
+        if record.server_override.is_none()
+            && console.store().setting(SETTING_PUBLIC_ADDR)?.is_none()
+        {
+            return Err(ApiError::new(
+                StatusCode::CONFLICT,
+                "服务还没有设置对外地址，请超管先完成服务设置",
+            ));
+        }
+        return Ok(Json(PreparedAssist {
+            ticket: B64.encode(ticket_id),
+        }));
+    }
+
+    let Some(raw_code) = body
+        .code
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return Err(ApiError::bad_request("请提供协助凭证或票据"));
+    };
+    let cred = Credential::parse(raw_code)
         .map_err(|_| ApiError::bad_request("协助凭证格式不正确，请检查链接是否完整"))?;
     if cred.pin != console.pin {
         return Err(ApiError::bad_request("此协助凭证不属于当前服务器"));

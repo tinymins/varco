@@ -319,13 +319,26 @@ function limitText(code) {
   return parts.join("，") || "永久";
 }
 
-function assistActionsFor(codeSecret, clients) {
-  const linkUrl = new URL("downloads#" + codeSecret, location.href).href;
-  const linkHolder = el("span", { hidden: true }, linkUrl);
+function assistActionsFor(codeSecret, ticket, clients) {
+  const linkHolder = el("span", { hidden: true });
   let timer;
   const copyLink = button("复制下载链接", {
     size: "sm",
     onclick: async () => {
+      let resolved = ticket;
+      if (!resolved) {
+        try {
+          setBusy(copyLink, true);
+          resolved = (await api("POST", "downloads/prepare", { code: codeSecret })).ticket;
+        } catch (error) {
+          toast(error.message, "error");
+          return;
+        } finally {
+          setBusy(copyLink, false);
+        }
+      }
+      const linkUrl = new URL("downloads?id=" + encodeURIComponent(resolved), location.href).href;
+      linkHolder.textContent = linkUrl;
       const ok = await copyText(linkUrl, linkHolder);
       copyLink.lastChild.textContent = ok ? "链接已复制" : "复制失败";
       clearTimeout(timer);
@@ -343,9 +356,10 @@ function assistActionsFor(codeSecret, clients) {
       onselect: async () => {
         try {
           setBusy(trigger, true);
-          const { ticket } = await api("POST", "downloads/prepare", { code: codeSecret });
+          const payload = ticket ? { ticket } : { code: codeSecret };
+          const prepared = await api("POST", "downloads/prepare", payload);
           const link = el("a", {
-            href: "downloads/assist/" + encodeURIComponent(ticket) + "/" + encodeURIComponent(c.file),
+            href: "downloads/assist/" + encodeURIComponent(prepared.ticket) + "/" + encodeURIComponent(c.file),
           });
           document.body.append(link);
           link.click();
@@ -377,7 +391,7 @@ async function showCodeCopies(id) {
           label: "默认 Code",
           hint: "只入网",
           secret: shown.code,
-          actions: assistActionsFor(shown.code, clients),
+          actions: assistActionsFor(shown.code, shown.ticket, clients),
         }),
         copies.keyed.length
           ? el("p", { class: "muted" }, "发给客户“下载链接”或“协助包”后，对方打开即可自动建立一对一诊断连接，无需手动填写配置。")
@@ -386,7 +400,7 @@ async function showCodeCopies(id) {
           label: "快速援助：" + key.name,
           hint: key.fingerprint,
           secret: key.code,
-          actions: assistActionsFor(key.code, clients),
+          actions: assistActionsFor(key.code, key.ticket, clients),
         })),
       ]);
     if (!copies.ip) return;

@@ -1659,8 +1659,14 @@ async fn assist_downloads_patch_unsigned_slots_preserve_ev_signatures_and_honor_
     let (_, copies) = h
         .as_root(Method::GET, &format!("{codes_uri}/{code_id}/copies"), None)
         .await;
+    let plain_ticket = copies["ticket"].as_str().unwrap();
+    assert_eq!(plain_ticket.len(), 22);
     let joint_code = copies["keyed"][0]["code"].as_str().unwrap();
+    let copy_ticket = copies["keyed"][0]["ticket"].as_str().unwrap();
+    assert_eq!(copy_ticket.len(), 22);
+    assert_ne!(plain_ticket, copy_ticket);
 
+    // Preparing by legacy raw Code and by `?id=<ticket>` yield the exact same short ID.
     let (status, _, prepared) = h
         .send(
             Method::POST,
@@ -1671,6 +1677,28 @@ async fn assist_downloads_patch_unsigned_slots_preserve_ev_signatures_and_honor_
         .await;
     assert_eq!(status, StatusCode::OK, "{prepared}");
     let ticket_b64 = prepared["ticket"].as_str().unwrap();
+    assert_eq!(ticket_b64, copy_ticket);
+
+    let (status, _, by_ticket) = h
+        .send(
+            Method::POST,
+            "/api/downloads/prepare",
+            &Credential_::None,
+            Some(json!({"ticket": ticket_b64})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{by_ticket}");
+    assert_eq!(by_ticket["ticket"], ticket_b64);
+
+    let (status, _, _) = h
+        .send(
+            Method::POST,
+            "/api/downloads/prepare",
+            &Credential_::None,
+            Some(json!({"ticket": "not-a-valid-ticket"})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
 
     // Unsigned binary gets its 4 KiB slot patched in-stream with the joint Code.
     let (status, headers, linux_bytes) = h
@@ -1746,6 +1774,15 @@ async fn assist_downloads_patch_unsigned_slots_preserve_ev_signatures_and_honor_
             "/api/downloads/prepare",
             &Credential_::None,
             Some(json!({"code": joint_code})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _, _) = h
+        .send(
+            Method::POST,
+            "/api/downloads/prepare",
+            &Credential_::None,
+            Some(json!({"ticket": ticket_b64})),
         )
         .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
