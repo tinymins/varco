@@ -2,7 +2,7 @@
 //! everything here can be tested over real TLS without root.
 use super::error::FailReason;
 use super::ssh::{self, store as ssh_store, ListenSource, SshService, SshState};
-use crate::credential::{decode_secret, encode_secret, Credential, Pin};
+use crate::credential::{decode_secret, encode_secret, wss_authority, Credential, Pin};
 use crate::embed::TicketId;
 use crate::proto::{
     ipv4_endpoints, read_frame, write_frame, Frame, Hello, ManagedKey, Member, MemberSsh,
@@ -25,7 +25,9 @@ use tokio::io::{split, AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, watch};
 use tokio_rustls::TlsConnector;
+use tokio_tungstenite::tungstenite::{protocol::WebSocketConfig, Message};
 use tracing::{debug, info, warn};
+use varco_core::ws::{BinaryStream, Incoming, MAX_MESSAGE};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const HEARTBEAT: Duration = Duration::from_secs(10);
@@ -420,7 +422,9 @@ pub(super) async fn run_with_directory<F: DeviceFactory>(
     set_phase(&status, Phase::Stopped);
 }
 
-type ClientTls = tokio_rustls::client::TlsStream<TcpStream>;
+trait RelayIo: AsyncRead + AsyncWrite + Unpin + Send {}
+impl<T: AsyncRead + AsyncWrite + Unpin + Send> RelayIo for T {}
+type ClientTls = tokio_rustls::client::TlsStream<Box<dyn RelayIo>>;
 
 fn map_reject(reason: RejectReason) -> FailReason {
     match reason {
@@ -433,21 +437,52 @@ fn map_reject(reason: RejectReason) -> FailReason {
     }
 }
 
-async fn connect_tls(server: &str, pin: Pin) -> Result<ClientTls, FailReason> {
-    let unreachable = |detail: String| FailReason::ServerUnreachable(detail);
-    let tcp = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(server))
+async fn connect_transport(server: &str) -> Result<Box<dyn RelayIo>, FailReason> {
+    if wss_authority(server).is_some() {
+        // The outer handshake verifies the proxy's host against OS roots.
+        // Never retry a failed upgrade or certificate check over plain TCP.
+        let config = WebSocketConfig::default()
+            .read_buffer_size(16 * 1024)
+            .write_buffer_size(0)
+            .max_write_buffer_size(2 * MAX_MESSAGE)
+            .max_message_size(Some(MAX_MESSAGE))
+            .max_frame_size(Some(MAX_MESSAGE));
+        let (socket, _) = tokio_tungstenite::connect_async_with_config(server, Some(config), true)
+            .await
+            .map_err(|e| FailReason::ServerUnreachable(e.to_string()))?;
+        return Ok(Box::new(BinaryStream::new(
+            socket,
+            |message| match message {
+                Message::Binary(data) => Incoming::Binary(data),
+                Message::Ping(_) | Message::Pong(_) => Incoming::Control,
+                Message::Close(_) => Incoming::Close,
+                Message::Text(_) | Message::Frame(_) => Incoming::Invalid,
+            },
+        )));
+    }
+    if server.contains("://") {
+        return Err(FailReason::BadCredential);
+    }
+    let tcp = TcpStream::connect(server)
         .await
-        .map_err(|_| unreachable("连接超时".to_owned()))?
-        .map_err(|e| unreachable(e.to_string()))?;
+        .map_err(|e| FailReason::ServerUnreachable(e.to_string()))?;
     if let Err(error) = crate::server::configure_socket(&tcp) {
         debug!(%error, "socket options not applied");
     }
+    Ok(Box::new(tcp))
+}
 
+async fn connect_tls(server: &str, pin: Pin) -> Result<ClientTls, FailReason> {
+    let unreachable = |detail: String| FailReason::ServerUnreachable(detail);
+    let stream = tokio::time::timeout(CONNECT_TIMEOUT, connect_transport(server))
+        .await
+        .map_err(|_| unreachable("连接超时".to_owned()))??;
+    // Both transports must authenticate the relay before sending any secrets.
     let config = tls::client_config(pin).map_err(|e| FailReason::Protocol(e.to_string()))?;
     let name = ServerName::try_from(tls::TLS_NAME).expect("constant is a valid name");
     tokio::time::timeout(
         CONNECT_TIMEOUT,
-        TlsConnector::from(config).connect(name, tcp),
+        TlsConnector::from(config).connect(name, stream),
     )
     .await
     .map_err(|_| unreachable("加密握手超时".to_owned()))?
@@ -517,15 +552,6 @@ pub async fn redeem_session(
         credential = credential.with_ssh_pubkey(key);
     }
     Ok((credential, managed))
-}
-
-impl ManagedKey {
-    fn valid(&self) -> bool {
-        match (&self.ssh_pubkey, &self.ssh_private_key) {
-            (Some(key), None) | (None, Some(key)) => !key.trim().is_empty(),
-            _ => false,
-        }
-    }
 }
 
 async fn connect(

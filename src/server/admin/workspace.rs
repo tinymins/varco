@@ -3,7 +3,7 @@
 use super::{internal, ApiError, ApiResult, Console, OwnerScoped, PageParams, Scoped, Standing};
 use crate::core::device;
 use crate::core::ssh::store as ssh_store;
-use crate::credential::Credential;
+use crate::credential::{wss_authority, Credential};
 use crate::server::hub::{MemberView, NetworkStats};
 use crate::server::store::{
     parse_duration, parse_ip_target, unix_now, AdminView, AdmitError, AuditEntry, Ban, BanTarget,
@@ -321,6 +321,11 @@ async fn direct_ip(
     public_addr: &str,
     configured: Option<String>,
 ) -> Result<Option<String>, String> {
+    // The WSS certificate covers the configured hostname. Replacing it with a
+    // resolved IP would also change the WebSocket Host header and TLS SNI.
+    if wss_authority(public_addr).is_some() {
+        return Ok(None);
+    }
     let host = public_addr
         .rsplit_once(':')
         .map_or(public_addr, |(host, _)| host);

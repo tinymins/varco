@@ -7,7 +7,9 @@
 //! this itself: it identifies honest clients and proves nothing about others.
 use sha2::{Digest, Sha256};
 
-const HEX_LEN: usize = 64;
+pub use varco_core::device::is_valid;
+#[cfg(test)]
+use varco_core::device::HEX_LEN;
 
 /// The raw id is hashed so the server never learns it. `None` if the system has none.
 pub fn device_id() -> Option<String> {
@@ -24,11 +26,6 @@ fn from_raw(raw: &str) -> Option<String> {
         .chain_update(raw.to_ascii_lowercase())
         .finalize();
     Some(digest.iter().map(|b| format!("{b:02x}")).collect())
-}
-
-/// What the server accepts: clients choose this text, and it reaches the console.
-pub fn is_valid(id: &str) -> bool {
-    id.len() == HEX_LEN && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 #[cfg(target_os = "linux")]

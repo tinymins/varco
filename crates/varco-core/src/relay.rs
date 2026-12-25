@@ -1,0 +1,480 @@
+//! Inner TLS and relay sessions shared by all transport listeners.
+use crate::credential::{decode_secret, encode_secret};
+use crate::device;
+use crate::embed::TicketId;
+use crate::hub::{Details, Forward, Hub, Network, Session, Traffic};
+use crate::proto::{
+    read_frame, write_frame, Frame, Hello, ManagedKey, RedeemTicket, RejectReason, SshReply,
+    TicketRedeemed, Welcome, MAX_CLIENT_FRAME, MTU, VERSION,
+};
+use crate::store::{
+    unix_now, Admission, Client, NewConnection, Refusal, RelayStore, TicketGrant, TicketRole,
+    TicketUse, UseDetails,
+};
+use anyhow::Result;
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD as B64, Engine};
+use std::net::IpAddr;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tokio::io::{split, AsyncRead, AsyncWrite, ReadHalf, WriteHalf};
+use tokio::sync::{mpsc, oneshot, OwnedSemaphorePermit, Semaphore};
+use tokio_rustls::{server::TlsStream, TlsAcceptor};
+use tracing::{debug, error, info, warn};
+
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Clients ping every 10 s, so this means several consecutive heartbeats were lost.
+const IDLE_TIMEOUT: Duration = Duration::from_secs(45);
+const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
+const MAX_PENDING_HANDSHAKES: usize = 256;
+
+/// Share one instance across listeners so all transports use the same
+/// membership, policy, pinned TLS identity and pending handshake budget.
+pub struct Relay<H> {
+    hub: Arc<Hub>,
+    store: Arc<H>,
+    acceptor: TlsAcceptor,
+    pending: Arc<Semaphore>,
+}
+
+impl<H: RelayStore> Relay<H> {
+    pub fn new(hub: Arc<Hub>, store: Arc<H>, tls_config: Arc<rustls::ServerConfig>) -> Self {
+        Self {
+            hub,
+            store,
+            acceptor: TlsAcceptor::from(tls_config),
+            pending: Arc::new(Semaphore::new(MAX_PENDING_HANDSHAKES)),
+        }
+    }
+
+    /// Serve one untrusted byte stream. The caller supplies the actual
+    /// peer address, even when the stream is wrapped by a host transport.
+    pub async fn serve_stream<S>(&self, stream: S, peer: IpAddr)
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        if let Some(permit) = self.reserve(peer) {
+            self.serve_reserved(stream, peer, permit).await;
+        }
+    }
+
+    /// A listener can reject overload before spawning a task for the stream.
+    pub fn try_serve_stream<S>(
+        self: &Arc<Self>,
+        stream: S,
+        peer: IpAddr,
+    ) -> Option<impl std::future::Future<Output = ()> + Send + 'static>
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        let permit = self.reserve(peer)?;
+        let relay = self.clone();
+        Some(async move { relay.serve_reserved(stream, peer, permit).await })
+    }
+
+    fn reserve(&self, peer: IpAddr) -> Option<OwnedSemaphorePermit> {
+        self.pending
+            .clone()
+            .try_acquire_owned()
+            .inspect_err(|_| debug!(%peer, "too many pending handshakes, dropping"))
+            .ok()
+    }
+
+    async fn serve_reserved<S>(&self, stream: S, peer: IpAddr, permit: OwnedSemaphorePermit)
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        let admitted = tokio::time::timeout(HANDSHAKE_TIMEOUT, self.admit(stream, peer)).await;
+        drop(permit);
+        match admitted {
+            Ok(Ok(Some(joined))) => self.run_session(joined).await,
+            Ok(Ok(None)) => {}
+            Ok(Err(error)) => debug!(%peer, %error, "handshake failed"),
+            Err(_) => debug!(%peer, "handshake timed out"),
+        }
+    }
+
+    async fn admit<S: AsyncRead + AsyncWrite + Unpin>(
+        &self,
+        stream: S,
+        peer: IpAddr,
+    ) -> Result<Option<Joined<'_, TlsStream<S>, H::Reservation>>> {
+        // Before TLS, so a banned address learns nothing.
+        if self.store.banned_ip(peer).await? {
+            debug!(%peer, "banned address, dropping");
+            return Ok(None);
+        }
+        let tls_stream = self.acceptor.accept(stream).await?;
+        let (mut reader, mut writer) = split(tls_stream);
+        let hello = match read_frame(&mut reader, MAX_CLIENT_FRAME).await? {
+            Frame::Hello(hello) => hello,
+            Frame::RedeemTicket(req) => {
+                let result = match ticket_id(&req) {
+                    Ok(ticket) => {
+                        self.store
+                            .resolve_ticket(&ticket, TicketUse::Redeem(peer))
+                            .await
+                    }
+                    Err(reason) => Err(reason),
+                };
+                match result {
+                    Ok(grant) => write_frame(&mut writer, &ticket_frame(grant)).await?,
+                    Err(refusal) => refuse(&mut writer, refusal).await?,
+                }
+                return Ok(None);
+            }
+            _ => anyhow::bail!("expected Hello or RedeemTicket"),
+        };
+        let client = Client {
+            client_id: &hello.client_id,
+            device: hello.device_id.as_deref().filter(|id| device::is_valid(id)),
+            peer,
+        };
+        let (membership, authorized) = match self.join_member(&hello, client).await {
+            Ok(joined) => joined,
+            Err(refusal) => {
+                refuse(&mut writer, refusal).await?;
+                return Ok(None);
+            }
+        };
+        let session = &membership.session;
+        let welcome = Welcome {
+            network: session.network_name.clone(),
+            ip: session.ip,
+            prefix: session.prefix,
+            mtu: MTU,
+        };
+        write_frame(&mut writer, &Frame::Welcome(welcome)).await?;
+        Ok(Some(Joined {
+            membership,
+            reader,
+            writer,
+            reservation: authorized.reservation,
+            peer,
+            device: client.device.map(str::to_owned),
+            client_id: hello.client_id,
+            code_id: authorized.code_id,
+        }))
+    }
+
+    async fn join_member(
+        &self,
+        hello: &Hello,
+        client: Client<'_>,
+    ) -> Result<(Membership<'_>, Admission<H::Reservation>), Refusal> {
+        if hello.version != VERSION {
+            return Err(RejectReason::UnsupportedVersion.into());
+        }
+        let secret = decode_secret(&hello.secret).ok_or(RejectReason::InvalidCredential)?;
+        let authorized = self.store.authorize(&secret, client).await?;
+        let session = self.hub.join_with_details(
+            authorized.workspace,
+            &hello.client_id,
+            &hello.hostname,
+            hello.prev_ip,
+            Details {
+                peer: Some(client.peer.to_canonical()),
+                device: client.device.map(str::to_owned),
+                code: Some(authorized.code_id.clone()),
+                since: unix_now(),
+            },
+            Instant::now(),
+        )?;
+        let membership = Membership {
+            hub: &self.hub,
+            session,
+        };
+        // A revocation between authorization and joining found nobody to kick.
+        if !self
+            .store
+            .still_allowed(authorized.workspace, &authorized.code_id, client)
+            .await
+            .map_err(Refusal::internal)?
+        {
+            return Err(RejectReason::Removed.into());
+        }
+        Ok((membership, authorized))
+    }
+
+    async fn run_session<S>(&self, joined: Joined<'_, S, H::Reservation>)
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        let Joined {
+            mut membership,
+            mut reader,
+            writer,
+            reservation,
+            peer,
+            device,
+            client_id,
+            code_id,
+        } = joined;
+        let session = &mut membership.session;
+        let kick = session.kick.clone();
+        // A client sends its first frame once its NIC is up. Until then a
+        // failed connection must not cost a limited Code one of its uses.
+        let first = if let Some(reservation) = reservation {
+            let first = tokio::select! {
+                frame = tokio::time::timeout(IDLE_TIMEOUT, read_frame(&mut reader, MAX_CLIENT_FRAME)) => frame,
+                _ = kick.notified() => return,
+            };
+            let Ok(Ok(frame)) = first else {
+                debug!(ip = %session.ip, "ended before first use");
+                return;
+            };
+            let details = UseDetails {
+                device: device.as_deref(),
+                hostname: &session.hostname,
+                peer,
+            };
+            if let Err(error) = self.store.confirm_use(reservation, details).await {
+                warn!(%error, "first use of a Code not recorded, closing");
+                return;
+            }
+            Some(frame)
+        } else {
+            None
+        };
+        info!(network = %session.network_name, hostname = %session.hostname, ip = %session.ip, "member online");
+        let connection = NewConnection {
+            workspace: session.network.id(),
+            client: &client_id,
+            hostname: &session.hostname,
+            ip: session.ip,
+            peer,
+            device: device.as_deref(),
+            code_id: Some(&code_id),
+        };
+        // History is not worth refusing a working connection over.
+        let record = self
+            .store
+            .connected(connection)
+            .await
+            .inspect_err(|detail| warn!(%detail, "connection not recorded"))
+            .ok();
+        let (reply_tx, reply_rx) = mpsc::channel(8);
+        let (subscribe, subscription) = oneshot::channel();
+        let packets = std::mem::replace(&mut session.rx, mpsc::channel(1).1);
+        let traffic = session.traffic.clone();
+        let mut tasks = tokio::task::JoinSet::new();
+        tasks.spawn(read_loop(
+            session.network.clone(),
+            traffic.clone(),
+            session.ip,
+            session.session_id,
+            reader,
+            (reply_tx.clone(), subscribe),
+            first,
+        ));
+        tasks.spawn(write_loop(
+            writer,
+            packets,
+            session.members.clone(),
+            reply_rx,
+            session.network.clone(),
+            traffic.clone(),
+        ));
+        tokio::select! {
+            _ = tasks.join_next() => {}
+            _ = self.push_keys(session, &code_id, subscription, reply_tx) => {}
+            _ = kick.notified() => debug!(ip = %session.ip, "disconnected by a newer connection or the console"),
+        }
+        tasks.abort_all();
+        info!(network = %session.network_name, hostname = %session.hostname, ip = %session.ip, "member offline");
+        drop(membership);
+        if let Some(id) = record {
+            if let Err(detail) = self
+                .store
+                .disconnected(id, traffic.rx(), traffic.tx())
+                .await
+            {
+                warn!(%detail, "connection end not recorded");
+            }
+        }
+    }
+
+    /// The session already paid for its Code use. Re-read on subscribe
+    /// (including reconnects) and on each rotation. Notify retains a permit
+    /// when a rotation races the read.
+    async fn push_keys(
+        &self,
+        session: &Session,
+        code_id: &str,
+        subscription: oneshot::Receiver<TicketId>,
+        replies: mpsc::Sender<Frame>,
+    ) {
+        let Ok(ticket) = subscription.await else {
+            return;
+        };
+        loop {
+            let Ok(grant) = self.store.resolve_ticket(&ticket, TicketUse::Refresh).await else {
+                return;
+            };
+            if grant.workspace != session.network.id()
+                || grant.code_id != code_id
+                || matches!(grant.role, TicketRole::Static { .. })
+            {
+                return;
+            }
+            if replies.send(ticket_frame(grant)).await.is_err() {
+                return;
+            }
+            session.key_changed.notified().await;
+        }
+    }
+}
+
+/// Ensure an async host timeout, cancelled stream, or failed Welcome always
+/// releases the lease even if the session tasks have not started yet.
+struct Membership<'a> {
+    hub: &'a Hub,
+    session: Session,
+}
+
+impl Drop for Membership<'_> {
+    fn drop(&mut self) {
+        self.hub.leave(&self.session, Instant::now());
+    }
+}
+
+struct Joined<'a, S, R> {
+    membership: Membership<'a>,
+    reader: ReadHalf<S>,
+    writer: WriteHalf<S>,
+    reservation: Option<R>,
+    peer: IpAddr,
+    device: Option<String>,
+    client_id: String,
+    code_id: String,
+}
+
+async fn refuse(writer: &mut (impl AsyncWrite + Unpin), refusal: Refusal) -> Result<()> {
+    match refusal {
+        Refusal::Reject(reason) => write_frame(writer, &Frame::Reject(reason)).await?,
+        Refusal::Internal(detail) => {
+            error!(%detail, "cannot authorize connection");
+            anyhow::bail!("authorization error");
+        }
+    }
+    Ok(())
+}
+
+fn ticket_id(req: &RedeemTicket) -> Result<TicketId, Refusal> {
+    if req.version != VERSION {
+        return Err(RejectReason::UnsupportedVersion.into());
+    }
+    B64.decode(req.ticket.trim())
+        .ok()
+        .and_then(|raw| raw.try_into().ok())
+        .ok_or(RejectReason::InvalidCredential.into())
+}
+
+fn ticket_frame(grant: TicketGrant) -> Frame {
+    let secret = encode_secret(&grant.secret);
+    let (ssh_pubkey, ssh_private_key) = match grant.role {
+        TicketRole::Static { ssh_pubkey } => {
+            return Frame::TicketRedeemed(TicketRedeemed { secret, ssh_pubkey })
+        }
+        TicketRole::Controller { private_key } => (None, Some(private_key)),
+        TicketRole::Assistant { public_key } => (Some(public_key), None),
+    };
+    Frame::ManagedKey(ManagedKey {
+        secret,
+        ssh_pubkey,
+        ssh_private_key,
+    })
+}
+
+async fn read_loop<R: AsyncRead + Unpin>(
+    network: Arc<Network>,
+    traffic: Arc<Traffic>,
+    ip: std::net::Ipv4Addr,
+    session_id: u64,
+    mut reader: R,
+    (replies, subscribe): (mpsc::Sender<Frame>, oneshot::Sender<TicketId>),
+    mut first: Option<Frame>,
+) {
+    let mut subscribe = Some(subscribe);
+    loop {
+        let frame = if let Some(frame) = first.take() {
+            frame
+        } else {
+            match tokio::time::timeout(IDLE_TIMEOUT, read_frame(&mut reader, MAX_CLIENT_FRAME))
+                .await
+            {
+                Ok(Ok(frame)) => frame,
+                Ok(Err(error)) => {
+                    debug!(%ip, %error, "read ended");
+                    return;
+                }
+                Err(_) => {
+                    info!(%ip, "no heartbeat, closing");
+                    return;
+                }
+            }
+        };
+        match frame {
+            Frame::Packet(packet) => {
+                traffic.add_rx(packet.len());
+                network.traffic().add_rx(packet.len());
+                match network.forward(ip, packet) {
+                    Forward::Sent | Forward::NoRoute | Forward::QueueFull | Forward::NotIpv4 => {}
+                    Forward::SpoofedSource => debug!(%ip, "dropped packet with forged source"),
+                }
+            }
+            Frame::Ping(nonce) => {
+                // A full channel means pongs are not draining; the idle timer handles that.
+                let _ = replies.try_send(Frame::Pong(nonce));
+            }
+            Frame::SshUpdate(ssh) => network.set_ssh(ip, session_id, ssh),
+            Frame::RedeemTicket(req) => {
+                let (Some(tx), Ok(ticket)) = (subscribe.take(), ticket_id(&req)) else {
+                    return;
+                };
+                let _ = tx.send(ticket);
+            }
+            Frame::SshQuery(query) => {
+                let info = network.member_ssh(query.ip);
+                let _ = replies.try_send(Frame::SshReply(SshReply { query, info }));
+            }
+            other => {
+                debug!(%ip, ?other, "unexpected frame, closing");
+                return;
+            }
+        }
+    }
+}
+
+async fn write_loop<W: AsyncWrite + Unpin>(
+    mut writer: W,
+    mut packets: tokio::sync::mpsc::Receiver<bytes::Bytes>,
+    mut members: tokio::sync::watch::Receiver<Arc<Vec<crate::proto::Member>>>,
+    mut replies: tokio::sync::mpsc::Receiver<Frame>,
+    network: Arc<Network>,
+    traffic: Arc<Traffic>,
+) {
+    members.mark_changed();
+    loop {
+        let frame = tokio::select! {
+            Some(packet) = packets.recv() => {
+                traffic.add_tx(packet.len());
+                network.traffic().add_tx(packet.len());
+                Frame::Packet(packet)
+            }
+            Some(reply) = replies.recv() => reply,
+            Ok(()) = members.changed() => Frame::Members((**members.borrow_and_update()).clone()),
+            else => return,
+        };
+        match tokio::time::timeout(WRITE_TIMEOUT, write_frame(&mut writer, &frame)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => {
+                debug!(%error, "write ended");
+                return;
+            }
+            Err(_) => {
+                info!("peer not draining, closing");
+                return;
+            }
+        }
+    }
+}

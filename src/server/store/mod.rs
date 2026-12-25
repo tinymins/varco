@@ -4,6 +4,7 @@
 mod accounts;
 mod codes;
 mod records;
+mod relay;
 #[cfg(test)]
 mod tests;
 
@@ -13,23 +14,23 @@ pub use accounts::{
 };
 pub use codes::{
     AdmitError, AdmittedCode, AssistTicketRecord, CodeLimits, CodeRecord, CodeStatus, CodeUse,
-    ManagedTickets, Reservation, UseDetails,
+    ManagedTickets, Reservation,
 };
-pub use records::{AuditEntry, Ban, BanTarget, ConnectionRecord, Kicked, NewConnection};
+pub use records::{AuditEntry, Ban, BanTarget, ConnectionRecord, Kicked};
+pub use varco_core::store::{
+    client_key, unix_now, NewConnection, UseDetails, Workspace, WorkspaceId,
+};
 
 use crate::credential::generate_secret;
 use anyhow::Context;
 use ipnet::{IpNet, Ipv4Net};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::Serialize;
-use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::net::IpAddr;
 use std::path::Path;
 use std::sync::{Mutex, MutexGuard};
-use std::time::{SystemTime, UNIX_EPOCH};
 
-pub type WorkspaceId = i64;
 pub type UserId = i64;
 
 pub const ROOT_USERNAME: &str = "root";
@@ -198,23 +199,12 @@ CREATE TABLE audit_log (
 CREATE INDEX audit_by_workspace ON audit_log (workspace_id, at);
 ";
 
-pub fn unix_now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |elapsed| elapsed.as_secs())
-}
-
 pub(crate) fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 pub(crate) fn random_id() -> String {
     hex(&generate_secret()[..8])
-}
-
-/// Hash of anything that acts as a credential. Only this is stored or shown.
-pub fn client_key(client_id: &str) -> String {
-    hex(&Sha256::digest(client_id.as_bytes()))
 }
 
 /// `30m`, `24h` or `7d`, in seconds.
@@ -287,20 +277,6 @@ pub enum ChangeError {
     Invalid(String),
     #[error("cannot save: {0}")]
     Db(#[from] rusqlite::Error),
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct Workspace {
-    pub id: WorkspaceId,
-    pub name: String,
-    pub cidr: String,
-    pub created_at: u64,
-}
-
-impl Workspace {
-    pub fn net(&self) -> Option<Ipv4Net> {
-        self.cidr.parse().ok()
-    }
 }
 
 #[derive(Debug, Clone, Copy)]

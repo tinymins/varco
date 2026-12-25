@@ -16,7 +16,7 @@ use varco::embed::{self, Embedded};
 use varco::launch::{self, Launch, Options};
 
 #[derive(Parser)]
-#[command(name = "varco", version, about = "凭证接入的 TCP 组网工具")]
+#[command(name = "varco", version, about = "凭证接入的 TCP 和 WSS 组网工具")]
 struct Args {
     /// 使用命令行而不是窗口
     #[arg(long)]

@@ -172,6 +172,7 @@ const ROUTES: &[(&str, &str, Needs)] = &[
     ("GET", "/components.js", Needs::Nothing),
     ("GET", "/style.css", Needs::Nothing),
     ("GET", "/healthz", Needs::Nothing),
+    ("GET", "/varco/ws", Needs::Nothing),
     ("GET", "/metrics", Needs::Super),
     ("POST", "/api/login", Needs::Nothing),
     ("POST", "/api/logout", Needs::Signed),

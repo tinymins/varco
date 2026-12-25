@@ -3,7 +3,7 @@
 //! to a Code for 1-click remote diagnostics.
 use super::{internal, ApiError, ApiResult, Console};
 use crate::core::ssh::store as ssh_store;
-use crate::credential::{Credential, Pin};
+use crate::credential::{wss_authority, Credential, Pin};
 use crate::embed::{self, Embedded, TicketId, SLOT_SIZE};
 use crate::proto::RejectReason;
 use crate::server::store::{unix_now, AdmitError, SETTING_PUBLIC_ADDR};
@@ -494,7 +494,7 @@ fn ticket_token_for(
         .is_some_and(|(pinned_srv, pinned_pin)| {
             &pinned_pin == pin && pinned_srv.as_deref() == Some(server)
         });
-    if can_use_pinned_short {
+    if can_use_pinned_short && wss_authority(server).is_none() {
         Ok(embed::encode_pinned_ticket(ticket_id))
     } else {
         embed::encode_full_ticket(ticket_id, server, pin).map_err(internal)

@@ -162,7 +162,7 @@ async function showSetup() {
       await api("PUT", "settings", { public_addr: addr.value, relay_listen: listen.value });
       await boot();
     },
-      field("对外地址（写进 Code）", addr),
+      field("对外地址（写进 Code）", addr, { hint: "TCP 填写 host:port，WSS 填写 wss://host[:port]/varco/ws" }),
       field("中继监听地址", listen),
       formActions(submitButton("保存")))));
 }
@@ -964,8 +964,8 @@ async function viewSettings() {
     formOf({ id: "settings-form" }, changes(() => api("PUT", "settings", {
       public_addr: addr.value, public_ip: publicIp.value, relay_listen: listen.value, history_days: Number(days.value),
     }), "已保存"),
-      field("对外地址", addr, { hint: "写进新 Code，已发出的 Code 仍指向旧地址" }),
-      field("对外 IP（可选）", publicIp, { hint: "用于复制 IP 版 Code。留空时由服务端解析对外地址的域名；服务器自己解析到内网地址时请手动填写" }),
+      field("对外地址", addr, { hint: "TCP 填写 host:port，WSS 填写 wss://host[:port]/varco/ws。已发出的 Code 仍指向旧地址" }),
+      field("对外 IP（可选）", publicIp, { hint: "仅用于 TCP 的 IP 版 Code。留空时自动解析，解析到内网地址时请手动填写" }),
       field("中继监听地址", listen, { hint: "修改时已连接的成员不受影响" }),
       field("连接历史和审计保留天数", days),
       formActions(submitButton("保存"))));

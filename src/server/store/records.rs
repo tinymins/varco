@@ -1,7 +1,7 @@
 //! Bans, kicks, connection history and the audit log.
 use super::{
-    canonical, client_key, like_pattern, parse_ip_target, random_id, ChangeError, Inner, Page,
-    PageRequest, Store, WorkspaceId,
+    canonical, client_key, like_pattern, parse_ip_target, random_id, ChangeError, Inner,
+    NewConnection, Page, PageRequest, Store, WorkspaceId,
 };
 use ipnet::IpNet;
 use rusqlite::params;
@@ -57,16 +57,6 @@ pub struct Kicked {
     pub client: String,
     pub hostname: String,
     pub at: u64,
-}
-
-pub struct NewConnection<'a> {
-    pub workspace: WorkspaceId,
-    pub client: &'a str,
-    pub hostname: &'a str,
-    pub ip: std::net::Ipv4Addr,
-    pub peer: IpAddr,
-    pub device: Option<&'a str>,
-    pub code_id: Option<&'a str>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]

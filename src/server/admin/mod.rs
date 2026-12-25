@@ -16,7 +16,8 @@ use super::store::{
 use super::Relay;
 use crate::credential::Pin;
 use anyhow::Context;
-use axum::extract::{FromRequestParts, Path, Request};
+use axum::extract::ws::{Message, WebSocketUpgrade};
+use axum::extract::{ConnectInfo, FromRequestParts, Path, Request, State};
 use axum::http::header::{
     AUTHORIZATION, CACHE_CONTROL, CONTENT_SECURITY_POLICY, CONTENT_TYPE, COOKIE, REFERRER_POLICY,
     X_CONTENT_TYPE_OPTIONS, X_FRAME_OPTIONS,
@@ -29,11 +30,13 @@ use axum::routing::{get, patch, post};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::Semaphore;
 use tracing::{error, info, warn};
+use varco_core::ws::{BinaryStream, Incoming, MAX_MESSAGE};
 
 const COOKIE_NAME: &str = "varco_admin";
 const SESSION_LIFETIME_SECS: u64 = 12 * 3600;
@@ -629,11 +632,36 @@ async fn stylesheet() -> impl IntoResponse {
     )
 }
 
+/// The reverse proxy terminates outer TLS; the relay still requires its own
+/// pinned TLS handshake. Only trust the peer of the actual HTTP connection.
+async fn relay_ws(
+    upgrade: WebSocketUpgrade,
+    State(console): State<Arc<Console>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+) -> Response {
+    upgrade
+        .read_buffer_size(16 * 1024)
+        .write_buffer_size(0)
+        .max_write_buffer_size(2 * MAX_MESSAGE)
+        .max_message_size(MAX_MESSAGE)
+        .max_frame_size(MAX_MESSAGE)
+        .on_upgrade(move |socket| async move {
+            let stream = BinaryStream::new(socket, |message| match message {
+                Message::Binary(data) => Incoming::Binary(data),
+                Message::Ping(_) | Message::Pong(_) => Incoming::Control,
+                Message::Close(_) => Incoming::Close,
+                Message::Text(_) => Incoming::Invalid,
+            });
+            console.relay.serve_stream(stream, peer.ip()).await;
+        })
+}
+
 pub fn router(console: Arc<Console>) -> Router {
     use account as a;
     use system as s;
     use workspace as w;
     Router::new()
+        .route("/varco/ws", get(relay_ws))
         .route("/", get(console_root))
         .route("/me", get(console_root))
         .route("/system", get(console_root))
@@ -752,7 +780,8 @@ pub async fn spawn(listen: &str, console: Arc<Console>) -> anyhow::Result<()> {
     }
     info!(%address, "admin console started");
     tokio::spawn(async move {
-        if let Err(detail) = axum::serve(listener, router(console)).await {
+        let service = router(console).into_make_service_with_connect_info::<SocketAddr>();
+        if let Err(detail) = axum::serve(listener, service).await {
             error!(%detail, "admin console stopped");
         }
     });

@@ -1,6 +1,7 @@
 //! What only the super administrator can do, plus health and metrics.
 use super::workspace::{ban_target, deadline, CreatedToken, NewBan, NewToken, TokenSecret};
 use super::{ApiError, ApiResult, Console, PageParams, SuperOnly};
+use crate::credential::wss_authority;
 use crate::server::hub::NetworkStats;
 use crate::server::store::{
     is_host_port, parse_cidr, unix_now, AuditEntry, Ban, ChangeError, Page, Role, TokenInfo,
@@ -90,9 +91,9 @@ pub async fn update_settings(
 ) -> ApiResult<StatusCode> {
     let store = console.store();
     let public_addr = body.public_addr.as_deref().map(str::trim);
-    if public_addr.is_some_and(|addr| !is_host_port(addr)) {
+    if public_addr.is_some_and(|addr| !is_host_port(addr) && wss_authority(addr).is_none()) {
         return Err(ApiError::bad_request(
-            "对外地址要写成 host:port 或 ip:port，例如 vpn.example.com:8443",
+            "对外地址请填写 host:port 或 wss://host[:port]/varco/ws",
         ));
     }
     let public_ip = body.public_ip.as_deref().map(str::trim);

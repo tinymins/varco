@@ -2,15 +2,15 @@
 
 [官网](https://lab.vmins.com/varco/) · [下载](../../releases/latest)
 
-凭证接入的 TCP 组网工具。打开程序，粘贴 Code，确认后加入组网。组网内的机器可以互通，除此之外什么也访问不了。
+支持 TCP 和 WSS 的凭证组网工具。打开程序，粘贴 Code，确认后加入组网。组网内的机器可以互通，除此之外什么也访问不了。
 
 ```
 客户端 A: 虚拟网卡 <-> TLS/TCP ─┐
-客户端 B: 虚拟网卡 <-> TLS/TCP ─┼─ varco server（按目标 IP 转发）
+客户端 B: 虚拟网卡 <-> TLS/WSS ─┼─ varco server（按目标 IP 转发）
 客户端 C: 虚拟网卡 <-> TLS/TCP ─┘
 ```
 
-服务端没有虚拟网卡，也不向外转发，所以客户端没有通往服务器本机、云内网或公网的路径。全部流量走一个 TCP 端口。
+服务端没有虚拟网卡，也不向外转发，所以客户端没有通往服务器本机、云内网或公网的路径。同一工作区的 TCP 和 WSS 客户端可以互通。
 
 需要远程调试时，[内置 SSH](#内置-ssh-服务器v020-起) 不用对方安装任何东西。对方电脑建不起虚拟网卡也没关系，[仅 SSH 模式](#仅-ssh-模式)依然能让你连上去。
 
@@ -133,8 +133,8 @@ varco code pack \
 ```
 
 - **EV 代码签名兼容**：
-  - 若服务端 `clients/` 目录放入的是**已带 Windows Authenticode（如 EV 证书）或 Apple Developer ID 签名的客户端**，后台和专属下载页**不会修改二进制的任何字节**（100% 保持原签名与单一文件哈希），而是自动通过 `varco-assist-<短票据>.exe` 文件名下发，客户端启动后经中继 TLS 端口兑换凭证；只要服务端未删除（吊销）对应 Code，该协助程序就长期有效。
-  - 在对客户端做 EV 签名前，可先执行 `varco code pack --lock-host vpn.example.com --from varco-windows-x64.exe -o varco-locked.exe`（仅锁定域名，不需要先搭好服务端）或 `--pin-from-code <任意本服Code>`（锁定服务端证书指纹，并把下载文件名缩短到 45 字符以内）再签名，防止已签名客户端被第三方挪作他用。
+  - 若服务端 `clients/` 目录放入的是**已带 Windows Authenticode（如 EV 证书）或 Apple Developer ID 签名的客户端**，后台和专属下载页**不会修改二进制的任何字节**（100% 保持原签名与单一文件哈希），而是自动通过 `varco-assist-<短票据>.exe` 文件名下发，客户端启动后通过指定的 TCP 或 WSS 入口兑换凭证；只要服务端未删除（吊销）对应 Code，该协助程序就长期有效。
+  - 在对客户端做 EV 签名前，可先执行 `varco code pack --lock-host vpn.example.com --from varco-windows-x64.exe -o varco-locked.exe`（仅锁定域名，不需要先搭好服务端）或 `--pin-from-code <任意本服Code>`（锁定服务端证书指纹，TCP 地址匹配时可使用短票据）再签名，防止已签名客户端被第三方挪作他用。
 
 **只生成联合 Code 文本**（三种方式都不需要联网，密钥不变，已配置的凭证继续有效）：
 
@@ -199,7 +199,7 @@ docker compose up -d
 
 ### 安装（systemd）
 
-记得在防火墙或云安全组放行中继的 TCP 端口（默认 8443）。
+使用 TCP 直连时，在防火墙或云安全组放行中继端口（默认 8443）。
 
 ```sh
 tar xzf varco-server-linux-x64.tar.gz && cd varco-server-linux-x64
@@ -241,7 +241,28 @@ location / {
 }
 ```
 
-挂在子路径下也可以，路径末尾要带 `/`。中继端口不要经过这层代理：它有自己的 TLS，拉黑 IP 也依赖真实的来源地址。
+后台可以挂在以 `/` 结尾的子路径。TCP 直连的中继端口使用自己的 TLS，客户端直接连接该端口。
+
+### 通过 WSS 接入（v1.4.0 起）
+
+1. 在已有 HTTPS 站点上单独代理 `/varco/ws` 到后台 HTTP 端口，保留原路径和 WebSocket 升级头。下例只开放中继入口，管理页面可继续留在内网。
+2. 将后台的「对外地址」设为 `wss://vpn.example.com/varco/ws`，非默认端口可写 `wss://vpn.example.com:9443/varco/ws`。中继监听地址仍填 TCP 监听地址。
+3. 重新复制 Code 或下载协助端、控制端。WSS 需要 v1.4.0 或更新的客户端。已发出的 TCP Code 仍走原端口，保留该端口即可让旧客户端继续使用。
+
+```nginx
+location = /varco/ws {
+    proxy_pass http://127.0.0.1:8444;
+    proxy_http_version 1.1;
+    proxy_set_header Host $host;
+    proxy_set_header Upgrade $http_upgrade;
+    proxy_set_header Connection "upgrade";
+    proxy_read_timeout 90s;
+}
+```
+
+客户端先用系统信任的根证书校验 HTTPS 站点，再通过二进制 WebSocket 建立 Varco 的 TLS 1.3 连接，校验中继公钥后才发送票据或凭证。校验失败时不会改走直连。精简 Linux 系统需要安装 CA 证书。
+
+独立服务端按实际连接对端记录地址，不读取客户端提供的 `X-Forwarded-For`。经反代时，连接记录和 IP 封禁看到的是代理地址。封禁该地址会影响代理后的所有成员，单台设备可按设备标识处理。
 
 ### 工作区和权限
 
@@ -308,7 +329,7 @@ journalctl -u varco -f
 
 - **备份数据目录**：`varco.db` 存工作区、账号、Code、Token 和黑名单，其中 Code 和 Token 可以直接使用，备份要同样妥善保管；`varco-server.key` 决定所有 Code 里的证书指纹，丢失后所有 Code 都要重发。文件损坏时服务端拒绝启动，不会当作空数据继续运行。
 - **修改对外地址**：只影响之后生成或复制的 Code，已发出的 Code 仍指向旧地址。
-- **IP 版 Code**：对外地址是域名时，复制 Code 的窗口可以切换到 IP，给 DNS 有故障的电脑用。IP 默认由服务端解析域名得到；如果服务器解析到的是内网地址，请在服务设置里填写对外 IP。服务器换 IP 后，发出的 IP 版 Code 会连不上。
+- **IP 版 Code**：TCP 对外地址是域名时，复制 Code 的窗口可以切换到 IP，给 DNS 有故障的电脑用。IP 默认由服务端解析域名得到；如果服务器解析到的是内网地址，请在服务设置里填写对外 IP。服务器换 IP 后，发出的 IP 版 Code 会连不上。
 - **修改中继监听地址**：已连接的成员不受影响。新地址绑定失败时保留旧地址。
 - **历史保留**：连接历史和审计默认保留 30 天，可在服务设置里修改。审计的来源地址来自代理上报，仅供参考。
 
@@ -328,6 +349,18 @@ cargo run --features gui  # 带窗口运行（Linux 需要 libfontconfig1-dev）
 scripts/package.sh        # 在 macOS 上本地构建发布产物到 dist/
 ```
 
+### 在 Rust 服务中嵌入中继
+
+```toml
+[dependencies]
+varco-core = { git = "https://github.com/tinymins/varco.git", tag = "v1.4.0" }
+```
+
+- 宿主实现 [`RelayStore`](crates/varco-core/src/store.rs)，负责准入、用量确认、票据角色和连接记录。独立服务端的 [SQLite 实现](src/server/store/relay.rs) 可供参考。核心库不依赖 SQLite、Slint 或虚拟网卡。
+- 按工作区创建共享的 `hub::Hub`，用持久化的中继身份构建 `tls::server_config`。同一组工作区的所有入口共用一个 `relay::Relay`，成员和在线连接保存在当前进程中。
+- TCP 连接直接交给 `Relay::serve_stream`。WebSocket 先限制帧和消息大小为 `ws::MAX_MESSAGE`，用 `ws::BinaryStream` 适配后交给同一方法。参考 [Axum 接入](src/server/admin/mod.rs)。
+- 用 `credential::Credential` 和 `embed::encode_full_ticket` 生成 Code 和文件名票据。宿主保存新密钥后，调用 `Hub::notify_key_change` 通知对应工作区和 Code 的在线成员重新取密钥。
+
 ## CI / 发布
 
 | 工作流 | 触发 | 内容 |
@@ -340,7 +373,7 @@ scripts/package.sh        # 在 macOS 上本地构建发布产物到 dist/
 
 Docker Hub 发布使用仓库 Actions Secrets `DOCKERHUB_USERNAME` 和 `DOCKERHUB_TOKEN`，需要对 `vmins/varco` 有读写权限。手动补发镜像时选择 **Docker Hub** 工作流，输入带 `v` 的标签（例如 `v1.3.0`），镜像版本号去掉前缀 `v`。
 
-发布新版本：修改 `Cargo.toml` 的 `version`，提交后执行：
+发布新版本：同步修改根目录和 `crates/varco-core` 下的 `Cargo.toml` 版本号，提交后执行：
 
 ```sh
 git tag v1.0.0 && git push origin v1.0.0

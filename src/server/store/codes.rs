@@ -1,6 +1,7 @@
 //! Codes, and the rule that their limits only apply to starting to use them.
 use super::{
-    canonical, client_key, hex, random_id, ChangeError, Page, PageRequest, Store, WorkspaceId,
+    canonical, client_key, hex, random_id, ChangeError, Page, PageRequest, Store, UseDetails,
+    WorkspaceId,
 };
 use crate::credential::{generate_secret, Secret};
 use crate::embed::TicketId;
@@ -11,7 +12,6 @@ use russh::keys::ssh_key::{private::Ed25519Keypair, LineEnding};
 use russh::keys::PrivateKey;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
-use std::net::IpAddr;
 use std::sync::Arc;
 
 fn secret_key(secret: &Secret) -> String {
@@ -132,12 +132,6 @@ impl From<rusqlite::Error> for AdmitError {
     fn from(error: rusqlite::Error) -> Self {
         Self::Db(error)
     }
-}
-
-pub struct UseDetails<'a> {
-    pub device: Option<&'a str>,
-    pub hostname: &'a str,
-    pub peer: IpAddr,
 }
 
 /// Holds a Code for a connection that has not proved it is up and running.

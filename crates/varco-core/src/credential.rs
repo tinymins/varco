@@ -7,23 +7,24 @@
 //! ```text
 //! [pin 32][secret 32][address][key-value pairs...][checksum 4]
 //! address:  [0][IPv4 4][port 2]  or  [host length][host][port 2]
+//! WSS:      [URL length][wss://host[:port]/varco/ws][0 0]
 //! pair:     [key 1][value length][value]
 //! ```
 //!
 //! Lengths are LEB128. Unknown keys are skipped, so new optional settings need no
 //! version number.
-use crate::core::ssh::store;
+use crate::ssh as store;
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD as B64, Engine};
 use rand::RngCore;
-use russh::keys::ssh_key::public::{Ed25519PublicKey, KeyData};
-use russh::keys::PublicKey;
 use sha2::{Digest, Sha256};
+use ssh_key::public::{Ed25519PublicKey, KeyData};
+use ssh_key::PublicKey;
 use std::fmt;
 use std::net::Ipv4Addr;
 use subtle::ConstantTimeEq;
 
 const PREFIX: &str = "varco://";
-const CHECKSUM_LEN: usize = 4;
+pub(crate) const CHECKSUM_LEN: usize = 4;
 const KEY_SSH_ED25519: u8 = 1;
 const KEY_SSH_OTHER: u8 = 2;
 
@@ -98,21 +99,66 @@ impl<'a> Reader<'a> {
         }
         Err(ParseError::Setting)
     }
+}
 
-    fn port(&mut self) -> Result<u16, ParseError> {
-        let bytes = self.take(2)?;
-        match u16::from_be_bytes([bytes[0], bytes[1]]) {
-            0 => Err(ParseError::Server),
-            port => Ok(port),
-        }
+fn split_authority(authority: &str) -> (&str, Option<&str>) {
+    match authority.rsplit_once(':') {
+        Some((host, port)) if !authority.ends_with(']') => (host, Some(port)),
+        _ => (authority, None),
     }
 }
 
+/// Only the relay's WSS endpoint is accepted. A path, userinfo or query mixed
+/// into the authority must never be interpreted differently by the TLS client.
+pub fn wss_authority(server: &str) -> Option<&str> {
+    let authority = server.strip_prefix("wss://")?.strip_suffix("/varco/ws")?;
+    let (host, port) = split_authority(authority);
+    if let Some(port) = port {
+        if !port.bytes().all(|c| c.is_ascii_digit()) || port.parse::<u16>().ok()? == 0 {
+            return None;
+        }
+    }
+    if let Some(ip) = host.strip_prefix('[').and_then(|h| h.strip_suffix(']')) {
+        ip.parse::<std::net::Ipv6Addr>().ok()?;
+    } else {
+        if host.contains(':') {
+            return None;
+        }
+        rustls::pki_types::ServerName::try_from(host).ok()?;
+    }
+    Some(authority)
+}
+
+pub fn server_host(server: &str) -> Option<&str> {
+    if server.contains("://") {
+        Some(split_authority(wss_authority(server)?).0)
+    } else {
+        Some(server.rsplit_once(':')?.0)
+    }
+}
+
+/// Codes and filename tickets reserve the previously invalid TCP port zero for
+/// a complete WSS URL. A TCP-only reader rejects it instead of downgrading.
+pub(crate) fn wire_address(server: &str) -> Option<(&str, u16)> {
+    if server.contains("://") {
+        wss_authority(server)?;
+        return Some((server, 0));
+    }
+    let (host, port) = server.rsplit_once(':')?;
+    let port = port.parse::<u16>().ok()?;
+    (!host.is_empty() && port != 0).then_some((host, port))
+}
+
+pub(crate) fn decode_address(host: &str, port: u16) -> Option<String> {
+    if port == 0 {
+        wss_authority(host)?;
+        return Some(host.to_owned());
+    }
+    (!host.is_empty() && !host.contains("://")).then(|| format!("{host}:{port}"))
+}
+
 fn write_address(out: &mut Vec<u8>, server: &str) {
-    let (host, port): (&str, u16) = match server.rsplit_once(':') {
-        Some((host, port)) => (host, port.parse().unwrap_or(0)),
-        None => (server, 0),
-    };
+    let (host, port) = wire_address(server).unwrap_or((server, 0));
     if let Ok(ip) = host.parse::<Ipv4Addr>() {
         out.push(0);
         out.extend_from_slice(&ip.octets());
@@ -124,21 +170,17 @@ fn write_address(out: &mut Vec<u8>, server: &str) {
 }
 
 fn read_address(reader: &mut Reader<'_>) -> Result<String, ParseError> {
-    let server = match reader.len()? {
+    let ipv4;
+    let host = match reader.len()? {
         0 => {
             let octets: [u8; 4] = reader.take(4)?.try_into().expect("length requested");
-            format!("{}:{}", Ipv4Addr::from(octets), reader.port()?)
+            ipv4 = Ipv4Addr::from(octets).to_string();
+            ipv4.as_str()
         }
-        len => {
-            let host = std::str::from_utf8(reader.take(len)?).map_err(|_| ParseError::Server)?;
-            format!("{host}:{}", reader.port()?)
-        }
+        len => std::str::from_utf8(reader.take(len)?).map_err(|_| ParseError::Server)?,
     };
-    if server_is_valid(&server) {
-        Ok(server)
-    } else {
-        Err(ParseError::Server)
-    }
+    let port = u16::from_be_bytes(reader.take(2)?.try_into().expect("length requested"));
+    decode_address(host, port).ok_or(ParseError::Server)
 }
 
 fn write_pair(out: &mut Vec<u8>, key: u8, value: &[u8]) {
@@ -164,12 +206,6 @@ fn read_ssh_key(key: u8, value: &[u8]) -> Result<PublicKey, ParseError> {
     PublicKey::from_bytes(value).map_err(|_| ParseError::Setting)
 }
 
-fn server_is_valid(server: &str) -> bool {
-    server
-        .rsplit_once(':')
-        .is_some_and(|(host, port)| !host.is_empty() && port.parse::<u16>().is_ok())
-}
-
 /// Bare IPv6 addresses gain the brackets a `host:port` needs. Anything else with a
 /// colon or a space is a mistake, such as a port written into the host setting.
 fn normalize_host(host: &str) -> Option<String> {
@@ -192,7 +228,7 @@ fn normalize_host(host: &str) -> Option<String> {
     Some(host.to_owned())
 }
 
-fn checksum(body: &[u8]) -> [u8; CHECKSUM_LEN] {
+pub(crate) fn checksum(body: &[u8]) -> [u8; CHECKSUM_LEN] {
     let digest = Sha256::digest(body);
     [digest[0], digest[1], digest[2], digest[3]]
 }
@@ -278,17 +314,29 @@ impl Credential {
         if port == Some(0) {
             return Err(ParseError::Server);
         }
-        let (current_host, current_port) =
-            self.server.rsplit_once(':').ok_or(ParseError::Server)?;
+        let wss = self.server.contains("://");
+        let authority = if wss {
+            wss_authority(&self.server).ok_or(ParseError::Server)?
+        } else {
+            &self.server
+        };
+        let (current_host, current_port) = split_authority(authority);
         let host = match host {
             Some(host) => normalize_host(host).ok_or(ParseError::Server)?,
             None => current_host.to_owned(),
         };
-        let port = port.map_or_else(|| current_port.to_owned(), |port| port.to_string());
-        let server = format!("{host}:{port}");
-        if !server_is_valid(&server) {
-            return Err(ParseError::Server);
-        }
+        let port = port.map(|p| p.to_string());
+        let address = match port.as_deref().or(current_port) {
+            Some(port) => format!("{host}:{port}"),
+            None if wss => host,
+            None => return Err(ParseError::Server),
+        };
+        let server = if wss {
+            format!("wss://{address}/varco/ws")
+        } else {
+            address
+        };
+        wire_address(&server).ok_or(ParseError::Server)?;
         self.server = server;
         Ok(self)
     }

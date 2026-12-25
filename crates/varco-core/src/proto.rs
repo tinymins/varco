@@ -172,6 +172,15 @@ fn invalid(message: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message.into())
 }
 
+impl ManagedKey {
+    pub fn valid(&self) -> bool {
+        match (&self.ssh_pubkey, &self.ssh_private_key) {
+            (Some(key), None) | (None, Some(key)) => !key.trim().is_empty(),
+            _ => false,
+        }
+    }
+}
+
 impl Frame {
     pub fn encode(&self) -> io::Result<BytesMut> {
         let (kind, json): (u8, Option<Vec<u8>>) = match self {
