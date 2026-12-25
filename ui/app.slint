@@ -55,6 +55,7 @@ export component App inherits Window {
     in property <bool> busy;
     in-out property <bool> assist-mode;
     in property <bool> assist-ready;
+    in property <MemberRow> assist-member;
     in property <string> assist-error-title;
     in property <bool> assist-can-retry;
 
@@ -121,7 +122,12 @@ export component App inherits Window {
         root.copy-request += 1;
         root.copied-member = "";
     }
+    function request-member-copy(member: MemberRow) {
+        root.cancel-member-copy();
+        root.copy-member(member, root.copy-request);
+    }
     changed joined => { root.cancel-member-copy(); }
+    changed assist-ready => { root.cancel-member-copy(); }
 
     member-timer := Timer {
         interval: 1500ms;
@@ -178,6 +184,15 @@ export component App inherits Window {
         }
         if root.joined && root.assist-ready: VerticalLayout {
             spacing: 8px;
+            if root.assist-member.ip != "": VerticalLayout {
+                spacing: 8px;
+                Row { label: "电脑名称"; value: root.assist-member.hostname; }
+                Row { label: "本机 IP"; value: root.assist-member.ip; }
+                Button {
+                    text: root.copied-member == root.assist-member.ip ? "已复制" : "复制";
+                    clicked => { root.request-member-copy(root.assist-member); }
+                }
+            }
             Text { text: "↑ " + root.upload; horizontal-alignment: center; font-size: 16px; }
             Text { text: "↓ " + root.download; horizontal-alignment: center; font-size: 16px; }
         }
@@ -333,10 +348,7 @@ export component App inherits Window {
                     Text { text: member.hostname; horizontal-stretch: 1; overflow: elide; vertical-alignment: center; }
                     Button {
                         text: root.copied-member == member.ip ? "已复制" : "复制";
-                        clicked => {
-                            root.cancel-member-copy();
-                            root.copy-member(member, root.copy-request);
-                        }
+                        clicked => { root.request-member-copy(member); }
                     }
                 }
 

@@ -12,7 +12,7 @@ use varco::core::error::FailReason;
 use varco::core::ssh::{self, store, SshService, SshState};
 use varco::credential::{compose, Credential};
 use varco::launch::{Launch, ResolvedTicket, Target};
-use varco::proto::MemberSsh;
+use varco::proto::{Member, MemberSsh};
 
 slint::include_modules!();
 
@@ -230,6 +230,14 @@ fn set_assist_failure(app: &App, title: &str, can_retry: bool) {
     app.set_assist_can_retry(can_retry);
 }
 
+fn member_row(member: &Member, local_ip: Ipv4Addr) -> MemberRow {
+    MemberRow {
+        hostname: member.hostname.as_str().into(),
+        ip: member.ip.to_string().into(),
+        is_self: member.ip == local_ip,
+    }
+}
+
 fn show_status(app: &App, status: &Status) {
     match &status.phase {
         Phase::Connected => {
@@ -255,11 +263,7 @@ fn show_status(app: &App, status: &Status) {
         let rows: Vec<MemberRow> = status
             .members
             .iter()
-            .map(|m| MemberRow {
-                hostname: m.hostname.as_str().into(),
-                ip: m.ip.to_string().into(),
-                is_self: m.ip == net.ip,
-            })
+            .map(|m| member_row(m, net.ip))
             .collect();
         // Keep the button under the pointer alive across a refresh mid-click.
         if !app.get_members().iter().eq(rows.iter().cloned()) {
@@ -318,6 +322,15 @@ fn tick(
                 let ready = !reconnecting
                     && matches!(state,
                     Some(SshState::Listening { ip, .. }) if status.net.as_ref().is_some_and(|n| n.ip == ip));
+                // Use the hostname as published to the controller, including server sanitization.
+                let local = status.net.as_ref().and_then(|net| {
+                    status
+                        .members
+                        .iter()
+                        .find(|m| m.ip == net.ip)
+                        .map(|m| member_row(m, net.ip))
+                });
+                app.set_assist_member(local.unwrap_or_default());
                 app.set_assist_ready(ready);
                 app.set_status_color(if ready { GREEN } else { AMBER });
                 app.set_status_text(
