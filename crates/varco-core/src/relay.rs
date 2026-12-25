@@ -118,7 +118,7 @@ impl<H: RelayStore> Relay<H> {
                 };
                 match result {
                     Ok(grant) => write_frame(&mut writer, &ticket_frame(grant)).await?,
-                    Err(refusal) => refuse(&mut writer, refusal).await?,
+                    Err(refusal) => refuse(&mut writer, peer, refusal).await?,
                 }
                 return Ok(None);
             }
@@ -132,7 +132,7 @@ impl<H: RelayStore> Relay<H> {
         let (membership, authorized) = match self.join_member(&hello, client).await {
             Ok(joined) => joined,
             Err(refusal) => {
-                refuse(&mut writer, refusal).await?;
+                refuse(&mut writer, peer, refusal).await?;
                 return Ok(None);
             }
         };
@@ -348,9 +348,16 @@ struct Joined<'a, S, R> {
     code_id: String,
 }
 
-async fn refuse(writer: &mut (impl AsyncWrite + Unpin), refusal: Refusal) -> Result<()> {
+async fn refuse(
+    writer: &mut (impl AsyncWrite + Unpin),
+    peer: IpAddr,
+    refusal: Refusal,
+) -> Result<()> {
     match refusal {
-        Refusal::Reject(reason) => write_frame(writer, &Frame::Reject(reason)).await?,
+        Refusal::Reject(reason) => {
+            write_frame(writer, &Frame::Reject(reason)).await?;
+            info!(%peer, "connection rejected");
+        }
         Refusal::Internal(detail) => {
             error!(%detail, "cannot authorize connection");
             anyhow::bail!("authorization error");
