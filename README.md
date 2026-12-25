@@ -351,6 +351,16 @@ cargo run --features gui  # 带窗口运行（Linux 需要 libfontconfig1-dev）
 scripts/package.sh        # 在 macOS 上本地构建发布产物到 dist/
 ```
 
+### 定制桌面界面
+
+构建时设置 `VARCO_UI_DIR` 指向界面目录，`cargo build --features gui` 会以 `fluent-dark` 编译其中的 `app.slint`。可直接导入 `NotoSansSC-Subset.otf`。Windows 同时读取该目录的 `app.rc` 和图标资源。不设置此变量时沿用内置界面。
+
+定制界面保留 `ui/app.slint` 中的 `App`、`Tray`、`MemberRow` 接口，并在 `App` 增加以下成员。
+
+- `in-out property <string> search` 用于按主机名或 IP 筛选其他成员。搜索内容变化时和点击刷新时调用 `refresh-members()`。
+- `out property <length> initial-width` 和 `initial-height` 指定当前角色的窗口尺寸。角色由服务端兑换票据的结果决定。
+- 无边框窗口在标题栏按下时调用 `drag-window()`，窗口按钮分别调用 `minimize-window()`、`toggle-maximize()`、`close-window()`。关闭行为与内置界面一致。
+
 ### 在 Rust 服务中嵌入中继
 
 ```toml

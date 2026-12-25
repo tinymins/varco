@@ -43,7 +43,7 @@ fn format_bytes(bytes: u64) -> String {
 fn traffic_line(total: u64, previous: u64, elapsed: Duration, assist: bool) -> SharedString {
     let per_second = total.saturating_sub(previous) as f64 / elapsed.as_secs_f64().max(0.001);
     let rate = format!("{}/s", format_bytes(per_second as u64));
-    if assist {
+    if assist || cfg!(varco_custom_ui) {
         rate.into()
     } else {
         format!("{}   {rate}", format_bytes(total)).into()
@@ -310,11 +310,18 @@ fn show_status(app: &App, status: &Status) {
         app.set_network(net.network.as_str().into());
         app.set_ip(net.ip.to_string().into());
         app.set_cidr(net.cidr().to_string().into());
-        let rows: Vec<MemberRow> = status
-            .members
-            .iter()
-            .map(|m| member_row(m, net.ip))
-            .collect();
+        let rows = status.members.iter().map(|m| member_row(m, net.ip));
+        #[cfg(varco_custom_ui)]
+        let rows = {
+            let query = app.get_search().trim().to_lowercase();
+            rows.filter(move |row| {
+                !row.is_self
+                    && (query.is_empty()
+                        || row.hostname.to_lowercase().contains(&query)
+                        || row.ip.contains(&query))
+            })
+        };
+        let rows: Vec<MemberRow> = rows.collect();
         // Keep the button under the pointer alive across a refresh mid-click.
         if !app.get_members().iter().eq(rows.iter().cloned()) {
             app.set_members(ModelRc::new(VecModel::from(rows)));
@@ -529,6 +536,65 @@ fn raise_window(app: &App) {
         window.set_visible(true);
         window.focus_window();
     });
+}
+
+#[cfg(varco_custom_ui)]
+fn install_custom_ui(app: &App, session: Rc<RefCell<Option<Session>>>) {
+    use slint::winit_030::WinitWindowAccessor;
+
+    let weak = app.as_weak();
+    app.on_drag_window(move || {
+        if let Some(app) = weak.upgrade() {
+            app.window().with_winit_window(|window| {
+                let _ = window.drag_window();
+            });
+        }
+    });
+    let weak = app.as_weak();
+    app.on_minimize_window(move || {
+        if let Some(app) = weak.upgrade() {
+            app.window().set_minimized(true);
+        }
+    });
+    let weak = app.as_weak();
+    app.on_toggle_maximize(move || {
+        if let Some(app) = weak.upgrade() {
+            app.window().set_maximized(!app.window().is_maximized());
+        }
+    });
+    let weak = app.as_weak();
+    app.on_close_window(move || {
+        if let Some(app) = weak.upgrade() {
+            // Use the same tray and exit policy as a native close request.
+            app.window()
+                .dispatch_event(slint::platform::WindowEvent::CloseRequested);
+        }
+    });
+    let weak = app.as_weak();
+    app.on_refresh_members(move || {
+        let Some(app) = weak.upgrade() else { return };
+        if !app.get_assist_mode() {
+            if let Some(active) = session.borrow().as_ref() {
+                show_status(&app, &active.connection.status.borrow());
+            }
+        }
+    });
+}
+
+// Ticket redemption starts in the compact view. Only the resolved role
+// determines which window to display, regardless of the filename prefix.
+fn select_role(app: &App, assist: bool) {
+    #[cfg(varco_custom_ui)]
+    let changed = app.get_assist_mode() != assist;
+    app.set_assist_mode(assist);
+    #[cfg(varco_custom_ui)]
+    if changed {
+        app.window().set_maximized(false);
+        app.window().set_size(slint::LogicalSize::new(
+            app.get_initial_width(),
+            app.get_initial_height(),
+        ));
+    }
 }
 
 /// Prevents duplicate local GUI runs of the same connection (or two blank windows)
@@ -886,7 +952,7 @@ impl SessionEnv {
             managed,
         } = access;
         let assist_mode = package_key.is_some();
-        app.set_assist_mode(assist_mode);
+        select_role(app, assist_mode);
         let credential_guard = match self.instances.acquire_credential(&credential) {
             Ok(guard) => guard,
             Err(()) => {
@@ -950,7 +1016,7 @@ fn begin_ticket_session(
 ) {
     let gen = attempt_gen.get().wrapping_add(1);
     attempt_gen.set(gen);
-    app.set_assist_mode(true);
+    select_role(app, true);
     app.set_error_text(SharedString::new());
     app.set_busy(true);
 
@@ -1044,6 +1110,8 @@ pub fn run(runtime: Handle, launch: &Launch) -> Result<(), slint::PlatformError>
         });
     }
     let session: Rc<RefCell<Option<Session>>> = Rc::default();
+    #[cfg(varco_custom_ui)]
+    install_custom_ui(&app, session.clone());
     let ssh_service: Rc<RefCell<Option<SshService>>> = Rc::default();
     let client_run: Rc<RefCell<ClientRun>> = Rc::default();
     let last_retry: Rc<RefCell<Option<PendingRetry>>> = Rc::default();
@@ -1231,7 +1299,7 @@ pub fn run(runtime: Handle, launch: &Launch) -> Result<(), slint::PlatformError>
             return;
         };
         manual_gen.set(manual_gen.get().wrapping_add(1));
-        app.set_assist_mode(false);
+        select_role(&app, false);
         app.set_busy(false);
         app.set_error_text(SharedString::new());
     });
@@ -1344,21 +1412,21 @@ pub fn run(runtime: Handle, launch: &Launch) -> Result<(), slint::PlatformError>
 
     if let Some(problem) = &launch.problem {
         if launch.preconfigured && (startup_is_assist || launch.ticket.is_some()) {
-            app.set_assist_mode(true);
+            select_role(&app, true);
             set_assist_failure(&app, "连接失败", false);
         } else {
             app.set_error_text(problem.as_str().into());
         }
     } else if !key_is_usable {
         if startup_is_assist {
-            app.set_assist_mode(true);
+            select_role(&app, true);
             set_assist_failure(&app, "连接失败", false);
         } else {
             app.set_error_text("启动配置里的 SSH 公钥无效".into());
         }
     } else if let Some(code) = &settings.code {
         if startup_is_assist {
-            app.set_assist_mode(true);
+            select_role(&app, true);
         }
         app.invoke_confirm(code.as_str().into());
     } else if let Some(ticket) = &settings.ticket {
