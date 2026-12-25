@@ -4,6 +4,7 @@
 //! a machine running without a virtual NIC.
 #[cfg(windows)]
 mod firewall;
+pub mod identity;
 mod process;
 mod server;
 mod sftp;

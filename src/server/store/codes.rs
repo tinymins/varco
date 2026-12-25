@@ -7,6 +7,8 @@ use crate::embed::TicketId;
 use crate::proto::RejectReason;
 use rand::RngCore;
 use rusqlite::{params, OptionalExtension};
+use russh::keys::ssh_key::{private::Ed25519Keypair, LineEnding};
+use russh::keys::PrivateKey;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::net::IpAddr;
@@ -34,6 +36,27 @@ pub struct AssistTicketRecord {
     pub secret: Secret,
     pub ssh_pubkey: Option<String>,
     pub server_override: Option<String>,
+    pub managed: bool,
+    pub controller: bool,
+}
+
+/// Neither a public download nor a Code holder gets the controller ticket.
+pub struct ManagedTickets {
+    pub public_key: String,
+    pub controller_ticket: TicketId,
+    pub assist_ticket: TicketId,
+}
+
+fn new_managed_key() -> (String, String) {
+    let key = PrivateKey::from(Ed25519Keypair::from_seed(&generate_secret()));
+    let public = key
+        .public_key()
+        .to_openssh()
+        .expect("generated Ed25519 public key");
+    let private = key
+        .to_openssh(LineEnding::LF)
+        .expect("generated Ed25519 private key");
+    (public, private.to_string())
 }
 
 /// Neither limit makes a permanent Code.
@@ -440,6 +463,90 @@ impl Store {
         Ok(count > 0)
     }
 
+    pub fn create_managed_key(&self, workspace: WorkspaceId, id: &str) -> Result<(), ChangeError> {
+        let (public, private) = new_managed_key();
+        let created = self.lock().db.execute(
+            "INSERT INTO managed_keys (code_id, public_key, private_key)
+             SELECT id, ?3, ?4 FROM codes WHERE workspace_id = ?1 AND id = ?2
+             ON CONFLICT(code_id) DO NOTHING",
+            params![workspace, id, public, private],
+        )?;
+        if created == 0 {
+            self.code_secret(workspace, id)?;
+            return Err(ChangeError::Conflict("此 Code 已有托管密钥".to_owned()));
+        }
+        Ok(())
+    }
+
+    pub fn rotate_managed_key(&self, workspace: WorkspaceId, id: &str) -> Result<(), ChangeError> {
+        let (public, private) = new_managed_key();
+        let changed = self.lock().db.execute(
+            "UPDATE managed_keys SET public_key = ?3, private_key = ?4
+             WHERE code_id = (SELECT id FROM codes WHERE workspace_id = ?1 AND id = ?2)",
+            params![workspace, id, public, private],
+        )?;
+        if changed == 0 {
+            return Err(ChangeError::NotFound);
+        }
+        Ok(())
+    }
+
+    /// Each server address has its own stable pair of tickets. The key is shared
+    /// by all addresses of the same Code, and may change without reissuing them.
+    pub fn managed_tickets(
+        &self,
+        workspace: WorkspaceId,
+        id: &str,
+        server_override: Option<&str>,
+    ) -> rusqlite::Result<Option<ManagedTickets>> {
+        let guard = self.lock();
+        let address = server_override.unwrap_or_default();
+        let Some(public_key) = guard
+            .db
+            .query_row(
+                "SELECT public_key FROM managed_keys JOIN codes ON codes.id = managed_keys.code_id
+             WHERE codes.workspace_id = ?1 AND codes.id = ?2",
+                params![workspace, id],
+                |row| row.get(0),
+            )
+            .optional()?
+        else {
+            return Ok(None);
+        };
+        guard.db.execute(
+            "INSERT INTO managed_tickets (code_id, server_override, controller_ticket, assist_ticket)
+             VALUES (?1, ?2, ?3, ?4) ON CONFLICT(code_id, server_override) DO NOTHING",
+            params![id, address, generate_ticket(), generate_ticket()],
+        )?;
+        guard
+            .db
+            .query_row(
+                "SELECT controller_ticket, assist_ticket FROM managed_tickets
+             WHERE code_id = ?1 AND server_override = ?2",
+                params![id, address],
+                |row| {
+                    Ok(ManagedTickets {
+                        public_key,
+                        controller_ticket: row.get(0)?,
+                        assist_ticket: row.get(1)?,
+                    })
+                },
+            )
+            .map(Some)
+    }
+
+    pub fn controller_key(&self, ticket: &TicketId) -> rusqlite::Result<Option<String>> {
+        self.lock()
+            .db
+            .query_row(
+                "SELECT private_key FROM managed_keys JOIN managed_tickets USING(code_id)
+             WHERE controller_ticket = ?1",
+                [ticket],
+                |row| row.get(0),
+            )
+            .optional()
+    }
+
     /// Creates or reuses the persistent short ticket bound to a Code (and optional SSH
     /// public key / server address override). Lives until the Code itself is deleted.
     pub fn ensure_assist_ticket(
@@ -535,26 +642,36 @@ fn lookup_assist_ticket(
 ) -> rusqlite::Result<Option<(AssistTicketRecord, CodeLimits)>> {
     let hash = ticket_key(ticket);
     db.query_row(
-        "SELECT a.ticket, c.workspace_id, c.id, c.secret, a.ssh_pubkey, a.server_override,
-                c.max_uses, c.expires_at
+        "SELECT c.workspace_id, c.id, c.secret, a.ssh_pubkey, a.server_override,
+                c.max_uses, c.expires_at, 0, 0
          FROM assist_tickets a
          JOIN codes c ON c.id = a.code_id
-         WHERE a.ticket_hash = ?1",
-        [&hash],
+         WHERE a.ticket_hash = ?1
+         UNION ALL
+         SELECT c.workspace_id, c.id, c.secret,
+                CASE WHEN t.assist_ticket = ?2 THEN k.public_key ELSE '' END,
+                t.server_override, c.max_uses, c.expires_at, 1, t.controller_ticket = ?2
+         FROM managed_tickets t
+         JOIN managed_keys k ON k.code_id = t.code_id
+         JOIN codes c ON c.id = t.code_id
+         WHERE t.assist_ticket = ?2 OR t.controller_ticket = ?2",
+        params![hash, ticket],
         |row| {
-            let ssh_raw: String = row.get(4)?;
-            let addr_raw: String = row.get(5)?;
+            let ssh_raw: String = row.get(3)?;
+            let addr_raw: String = row.get(4)?;
             let record = AssistTicketRecord {
-                ticket: row.get(0)?,
-                workspace_id: row.get(1)?,
-                code_id: row.get(2)?,
-                secret: row.get(3)?,
+                ticket: *ticket,
+                workspace_id: row.get(0)?,
+                code_id: row.get(1)?,
+                secret: row.get(2)?,
                 ssh_pubkey: (!ssh_raw.is_empty()).then_some(ssh_raw),
                 server_override: (!addr_raw.is_empty()).then_some(addr_raw),
+                managed: row.get(7)?,
+                controller: row.get(8)?,
             };
             let limits = CodeLimits {
-                max_uses: row.get(6)?,
-                expires_at: row.get::<_, Option<i64>>(7)?.map(|at| at as u64),
+                max_uses: row.get(5)?,
+                expires_at: row.get::<_, Option<i64>>(6)?.map(|at| at as u64),
             };
             Ok((record, limits))
         },

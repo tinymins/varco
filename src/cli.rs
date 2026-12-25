@@ -1,11 +1,14 @@
 //! Terminal front end: also the fallback when no window can be shown.
 use anyhow::Result;
+use russh::keys::{PrivateKey, PublicKey};
 use std::future::Future;
 use std::io::{IsTerminal, Write};
 use std::process::ExitCode;
 use tokio::runtime::Handle;
 use varco::core::backend::{self, Connection};
-use varco::core::engine::{self, Phase, Status};
+use varco::core::engine::{Phase, Status};
+use varco::core::error::FailReason;
+use varco::core::managed::{Access, ManagedTicket};
 use varco::core::ssh::{self, store, SshService, SshState};
 use varco::credential::Credential;
 use varco::launch::{Launch, Target};
@@ -83,10 +86,10 @@ pub async fn run(launch: Launch, #[cfg(unix)] start: Start) -> Result<ExitCode> 
     if let Some(problem) = &launch.problem {
         return Ok(fail(problem));
     }
-    let credential = if launch.code.is_none() {
+    let access = if launch.code.is_none() {
         if let Some(ticket) = &launch.ticket {
-            match engine::redeem_ticket(&ticket.server, ticket.pin, &ticket.ticket).await {
-                Ok(credential) => credential,
+            match Access::redeem(ticket).await {
+                Ok(access) => access,
                 Err(reason) => return Ok(fail(&reason.to_string())),
             }
         } else {
@@ -101,10 +104,14 @@ pub async fn run(launch: Launch, #[cfg(unix)] start: Start) -> Result<ExitCode> 
             Err(message) => return Ok(fail(&message)),
         }
     };
-    let ssh_only = launch.ssh_only_for(&credential);
+    let (ssh_only, granted_key) = access.settings(&launch);
+    let Access {
+        credential,
+        managed,
+    } = access;
     // Checked before joining: a key that was asked for and cannot work should
     // not leave a connection up that nobody can reach.
-    let ssh_keys = match launch.granted_key(&credential) {
+    let ssh_keys = match granted_key {
         Some(key) => match ssh::prepare(&key) {
             Ok(keys) => Some(keys),
             Err(error) => return Ok(fail(&format!("SSH 无法开启（{error}）"))),
@@ -127,20 +134,18 @@ pub async fn run(launch: Launch, #[cfg(unix)] start: Start) -> Result<ExitCode> 
     // Services, containers and scripts keep it in the foreground, as before.
     #[cfg(unix)]
     if !start.foreground && std::io::stdin().is_terminal() {
-        return background::launch(credential, ssh_only, ssh_keys, start.ssh_as);
+        return background::launch(credential, ssh_only, ssh_keys, start.ssh_as, managed);
     }
     let runtime = Handle::current();
     // In the foreground it runs in-process: its user can see and answer `sudo` themselves.
     let connection = join(&runtime, credential, ssh_only);
-    let ssh_service = ssh_keys.map(|(allowed, host_key)| {
-        let service = connection.start_ssh(&runtime, allowed, host_key);
-        println!("SSH 主机指纹：{}", service.host_fingerprint);
-        service
-    });
+    if let Some((_, host)) = &ssh_keys {
+        println!("SSH 主机指纹：{}", store::fingerprint(host.public_key()));
+    }
     let interrupted = async {
         let _ = tokio::signal::ctrl_c().await;
     };
-    let final_status = follow(connection, ssh_service, interrupted, |_, _| true).await;
+    let final_status = follow(connection, ssh_keys, managed, interrupted, |_, _| true).await;
     if matches!(final_status.phase, Phase::Failed(_)) {
         wait_for_key_if_interactive();
         return Ok(ExitCode::FAILURE);
@@ -148,13 +153,10 @@ pub async fn run(launch: Launch, #[cfg(unix)] start: Start) -> Result<ExitCode> 
     Ok(ExitCode::SUCCESS)
 }
 
-async fn resolve_cli_input(
-    launch: &Launch,
-    input: &str,
-) -> std::result::Result<Credential, String> {
+async fn resolve_cli_input(launch: &Launch, input: &str) -> std::result::Result<Access, String> {
     match launch.target(input)? {
-        Target::Direct(credential) => Ok(credential),
-        Target::Ticket(ticket) => engine::redeem_ticket(&ticket.server, ticket.pin, &ticket.ticket)
+        Target::Direct(credential) => Ok(Access::direct(credential)),
+        Target::Ticket(ticket) => Access::redeem(&ticket)
             .await
             .map_err(|reason| reason.to_string()),
     }
@@ -173,12 +175,28 @@ fn join(runtime: &Handle, credential: Credential, ssh_only: bool) -> Connection 
 /// returning false, ends it: SSH first, then the network. Returns the last status.
 async fn follow(
     connection: Connection,
-    mut ssh_service: Option<SshService>,
+    keys: Option<(PublicKey, PrivateKey)>,
+    managed: Option<ManagedTicket>,
     shutdown: impl Future<Output = ()>,
     mut watch: impl FnMut(&Status, Option<&SshState>) -> bool,
 ) -> Status {
     let mut status_rx = connection.status.clone();
-    let stop_tx = connection.stop;
+    let stop_tx = &connection.stop;
+    let mut key_watch = match managed.map(|ticket| ticket.watch(&connection)).transpose() {
+        Ok(watch) => watch,
+        Err(_) => {
+            let _ = stop_tx.send(true);
+            return key_failure(&status_rx);
+        }
+    };
+    let runtime = Handle::current();
+    let (mut ssh_service, host_key) = match keys {
+        Some((allowed, host)) => (
+            Some(connection.start_ssh(&runtime, allowed, host.clone())),
+            Some(host),
+        ),
+        None => (None, None),
+    };
     let mut ssh_state = ssh_service.as_ref().map(|service| service.state.clone());
     let mut last_ssh = None;
     tokio::pin!(shutdown);
@@ -227,13 +245,37 @@ async fn follow(
         let keep_going = watch(&status_rx.borrow().clone(), last_ssh.as_ref());
         if !keep_going && !stopping {
             stopping = true;
-            stop_all(&mut ssh_service, &mut ssh_state, &stop_tx).await;
+            stop_all(&mut ssh_service, &mut ssh_state, stop_tx).await;
         }
         tokio::select! {
             changed = status_rx.changed() => if changed.is_err() { break },
             _ = &mut shutdown, if !stopping => {
                 stopping = true;
-                stop_all(&mut ssh_service, &mut ssh_state, &stop_tx).await;
+                stop_all(&mut ssh_service, &mut ssh_state, stop_tx).await;
+            }
+            update = async {
+                let keys = key_watch.as_mut().unwrap();
+                keys.changed().await.ok()?;
+                Some(keys.refresh())
+            }, if !stopping && key_watch.is_some() => {
+                match update {
+                    Some(Ok(Some(allowed))) => {
+                        if let Some(old) = ssh_service.take() {
+                            old.stop().await;
+                        }
+                        let host = host_key.as_ref().expect("managed SSH host key");
+                        let next = connection.start_ssh(&runtime, allowed, host.clone());
+                        ssh_state = Some(next.state.clone());
+                        ssh_service = Some(next);
+                        last_ssh = None;
+                    }
+                    Some(Ok(None)) => {}
+                    None => key_watch = None,
+                    Some(Err(_)) => {
+                        stop_all(&mut ssh_service, &mut ssh_state, stop_tx).await;
+                        return key_failure(&status_rx);
+                    }
+                }
             }
             changed = async {
                 match &mut ssh_state {
@@ -254,6 +296,13 @@ async fn follow(
         }
     }
     final_status
+}
+
+fn key_failure(status: &tokio::sync::watch::Receiver<Status>) -> Status {
+    let mut failed = status.borrow().clone();
+    failed.phase = Phase::Failed(FailReason::Protocol("无法更新 SSH 密钥".to_owned()));
+    println!("失败：无法更新 SSH 密钥");
+    failed
 }
 
 /// While the network still exists, so clients see a clean close.
@@ -279,7 +328,6 @@ mod background {
     use super::*;
     use anyhow::Context;
     use russh::keys::ssh_key::LineEnding;
-    use russh::keys::{PrivateKey, PublicKey};
     use serde::{Deserialize, Serialize};
     use std::io::{BufRead, BufReader};
     use std::os::fd::{AsFd, OwnedFd};
@@ -301,6 +349,7 @@ mod background {
         code: String,
         ssh_only: bool,
         ssh: Option<Keys>,
+        managed: Option<ManagedTicket>,
     }
 
     /// OpenSSH text. The host key is this user's, so the fingerprint is the one
@@ -377,6 +426,7 @@ mod background {
         ssh_only: bool,
         ssh_keys: Option<(PublicKey, PrivateKey)>,
         ssh_as: Option<SshAs>,
+        managed: Option<ManagedTicket>,
     ) -> Result<ExitCode> {
         let dir = run_dir()?;
         if let Some(pid) = read_pid(&dir.join(PID_FILE)).filter(|&pid| alive(pid)) {
@@ -386,7 +436,10 @@ mod background {
         }
         // A virtual NIC needs root anyway, and then SSH runs as root too.
         let mut elevate = false;
-        if !is_root() {
+        // The controller must write its identity as the original user, even
+        // on later rotations. Only the NIC helper runs elevated in this case.
+        let controller = managed.is_some() && !ssh_only;
+        if !controller && !is_root() {
             let as_root = !ssh_only
                 || match ssh_as {
                     Some(choice) => choice == SshAs::Root,
@@ -425,6 +478,7 @@ mod background {
             code: credential.encode(),
             ssh_only,
             ssh,
+            managed,
         };
 
         let log_path = dir.join(LOG_FILE);
@@ -513,10 +567,12 @@ mod background {
         let mut terminate =
             tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
         let runtime = Handle::current();
-        let connection = join(&runtime, credential, input.ssh_only);
+        let connection = if input.managed.is_some() && !input.ssh_only {
+            backend::start(&runtime, credential, false)
+        } else {
+            join(&runtime, credential, input.ssh_only)
+        };
         let has_ssh = keys.is_some();
-        let ssh_service =
-            keys.map(|(allowed, host_key)| connection.start_ssh(&runtime, allowed, host_key));
 
         let pid_path = run_dir.join(PID_FILE);
         let pid = std::process::id().to_string();
@@ -524,28 +580,34 @@ mod background {
         let terminated = async move {
             terminate.recv().await;
         };
-        let final_status = follow(connection, ssh_service, terminated, |status, ssh| {
-            let ssh_ready =
-                !has_ssh || matches!(ssh, Some(SshState::Listening { .. } | SshState::Error(_)));
-            if status.phase != Phase::Connected || !ssh_ready {
-                return true;
-            }
-            let Some(link) = pending_report.take() else {
-                return true;
-            };
-            // Written before the report, so `varco stop` works once the parent says so.
-            if let Err(error) = std::fs::write(&pid_path, format!("{pid}\n")) {
-                let message = format!("无法写入 {}（{error}）", pid_path.display());
-                let _ = send_report(link, &Report::Failed(message));
-                return false;
-            }
-            let report = Report::Connected {
-                status: status.clone(),
-                ssh: ssh.cloned(),
-            };
-            // Nobody is waiting any more: the start was abandoned.
-            send_report(link, &report).is_ok()
-        })
+        let final_status = follow(
+            connection,
+            keys,
+            input.managed,
+            terminated,
+            |status, ssh| {
+                let ssh_ready = !has_ssh
+                    || matches!(ssh, Some(SshState::Listening { .. } | SshState::Error(_)));
+                if status.phase != Phase::Connected || !ssh_ready {
+                    return true;
+                }
+                let Some(link) = pending_report.take() else {
+                    return true;
+                };
+                // Written before the report, so `varco stop` works once the parent says so.
+                if let Err(error) = std::fs::write(&pid_path, format!("{pid}\n")) {
+                    let message = format!("无法写入 {}（{error}）", pid_path.display());
+                    let _ = send_report(link, &Report::Failed(message));
+                    return false;
+                }
+                let report = Report::Connected {
+                    status: status.clone(),
+                    ssh: ssh.cloned(),
+                };
+                // Nobody is waiting any more: the start was abandoned.
+                send_report(link, &report).is_ok()
+            },
+        )
         .await;
         if let Some(link) = pending_report {
             let reason = match &final_status.phase {

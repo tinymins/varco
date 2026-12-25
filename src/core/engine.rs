@@ -5,8 +5,8 @@ use super::ssh::{self, store as ssh_store, ListenSource, SshService, SshState};
 use crate::credential::{decode_secret, encode_secret, Credential, Pin};
 use crate::embed::TicketId;
 use crate::proto::{
-    ipv4_endpoints, read_frame, write_frame, Frame, Hello, Member, MemberSsh, RedeemTicket,
-    RejectReason, SshQuery, SshReply, Welcome, MAX_SERVER_FRAME, VERSION,
+    ipv4_endpoints, read_frame, write_frame, Frame, Hello, ManagedKey, Member, MemberSsh,
+    RedeemTicket, RejectReason, SshQuery, SshReply, Welcome, MAX_SERVER_FRAME, VERSION,
 };
 use crate::tls;
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD as B64, Engine};
@@ -110,6 +110,8 @@ impl Default for Status {
 pub(crate) struct Directory {
     listener: watch::Sender<Option<Listener>>,
     query: watch::Sender<Option<SshQuery>>,
+    ticket: watch::Sender<Option<TicketId>>,
+    key: watch::Sender<Option<ManagedKey>>,
 }
 
 #[derive(Clone)]
@@ -132,11 +134,26 @@ impl Directory {
         let _ = self.query.send(Some(query));
     }
 
+    pub(crate) fn watch_key(&self, ticket: TicketId) -> watch::Receiver<Option<ManagedKey>> {
+        let key = self.key.subscribe();
+        self.ticket.send_if_modified(|current| {
+            if current.is_some() {
+                return false;
+            }
+            *current = Some(ticket);
+            true
+        });
+        key
+    }
+
     fn subscribe(&self, ip: Ipv4Addr) -> DirectorySession {
         let mut listener = self.listener.subscribe();
         listener.mark_changed();
+        let mut ticket = self.ticket.subscribe();
+        ticket.mark_changed();
         DirectorySession {
             ip,
+            ticket,
             listener,
             current: None,
             last: None,
@@ -147,6 +164,7 @@ impl Directory {
 
 struct DirectorySession {
     ip: Ipv4Addr,
+    ticket: watch::Receiver<Option<TicketId>>,
     listener: watch::Receiver<Option<Listener>>,
     current: Option<Listener>,
     last: Option<MemberSsh>,
@@ -157,6 +175,14 @@ impl DirectorySession {
     async fn next(&mut self) -> Frame {
         loop {
             tokio::select! {
+                Ok(()) = self.ticket.changed() => {
+                    if let Some(ticket) = *self.ticket.borrow_and_update() {
+                        return Frame::RedeemTicket(RedeemTicket {
+                            version: VERSION,
+                            ticket: B64.encode(ticket),
+                        });
+                    }
+                }
                 Ok(()) = self.query.changed() => {
                     if let Some(query) = *self.query.borrow_and_update() {
                         return Frame::SshQuery(query);
@@ -346,7 +372,7 @@ pub(super) async fn run_with_directory<F: DeviceFactory>(
                 });
                 let started = Instant::now();
                 let ended = tokio::select! {
-                    ended = run_session(stream, dev, &net, &status, &counters, queries) => ended,
+                    ended = run_session(stream, dev, &net, &status, &counters, queries, directory.key.clone()) => ended,
                     _ = stop.changed() => break,
                 };
                 if started.elapsed() >= STABLE_SESSION {
@@ -441,6 +467,16 @@ pub async fn redeem_ticket(
     pin: Pin,
     ticket: &TicketId,
 ) -> Result<Credential, FailReason> {
+    redeem_session(server, pin, ticket)
+        .await
+        .map(|(credential, _)| credential)
+}
+
+pub async fn redeem_session(
+    server: &str,
+    pin: Pin,
+    ticket: &TicketId,
+) -> Result<(Credential, Option<ManagedKey>), FailReason> {
     let mut stream = connect_tls(server, pin).await?;
     let req = RedeemTicket {
         version: VERSION,
@@ -454,30 +490,41 @@ pub async fn redeem_ticket(
         .await
         .map_err(|_| FailReason::Protocol("等待服务器响应超时".to_owned()))?
         .map_err(protocol)?;
-    match reply {
-        Frame::TicketRedeemed(redeemed) => {
-            let secret = decode_secret(&redeemed.secret)
-                .ok_or_else(|| FailReason::Protocol("服务器下发的凭证无效".to_owned()))?;
-            let ssh_pubkey = match redeemed.ssh_pubkey {
-                Some(text) if !text.trim().is_empty() => Some(
-                    ssh_store::parse_public_key(&text)
-                        .map_err(|_| FailReason::Protocol("服务器下发的公钥无效".to_owned()))?,
-                ),
-                _ => None,
-            };
-            let mut credential = Credential {
-                server: server.to_owned(),
-                pin,
-                secret,
-                ssh_pubkey: None,
-            };
-            if let Some(key) = ssh_pubkey {
-                credential = credential.with_ssh_pubkey(key);
-            }
-            Ok(credential)
+    let (secret, public_key, managed) = match reply {
+        Frame::TicketRedeemed(redeemed) => (redeemed.secret, redeemed.ssh_pubkey, None),
+        Frame::ManagedKey(key) if key.valid() => {
+            (key.secret.clone(), key.ssh_pubkey.clone(), Some(key))
         }
-        Frame::Reject(reason) => Err(map_reject(reason)),
-        _ => Err(FailReason::Protocol("服务器响应不符合协议".to_owned())),
+        Frame::Reject(reason) => return Err(map_reject(reason)),
+        _ => return Err(FailReason::Protocol("服务器响应不符合协议".to_owned())),
+    };
+    let secret = decode_secret(&secret)
+        .ok_or_else(|| FailReason::Protocol("服务器下发的凭证无效".to_owned()))?;
+    let ssh_pubkey = match public_key {
+        Some(text) if !text.trim().is_empty() => Some(
+            ssh_store::parse_public_key(&text)
+                .map_err(|_| FailReason::Protocol("服务器下发的公钥无效".to_owned()))?,
+        ),
+        _ => None,
+    };
+    let mut credential = Credential {
+        server: server.to_owned(),
+        pin,
+        secret,
+        ssh_pubkey: None,
+    };
+    if let Some(key) = ssh_pubkey {
+        credential = credential.with_ssh_pubkey(key);
+    }
+    Ok((credential, managed))
+}
+
+impl ManagedKey {
+    fn valid(&self) -> bool {
+        match (&self.ssh_pubkey, &self.ssh_private_key) {
+            (Some(key), None) | (None, Some(key)) => !key.trim().is_empty(),
+            _ => false,
+        }
     }
 }
 
@@ -532,6 +579,7 @@ async fn run_session<S, D>(
     status: &watch::Sender<Status>,
     counters: &Arc<Counters>,
     queries: Option<DirectorySession>,
+    key: watch::Sender<Option<ManagedKey>>,
 ) -> SessionEnd
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -554,6 +602,7 @@ where
         status.clone(),
         counters.clone(),
         origin,
+        key,
     ));
     let ended = match tasks.join_next().await {
         Some(Ok(ended)) => ended,
@@ -623,6 +672,7 @@ async fn read_loop<R: AsyncRead + Unpin, D: Device>(
     status: watch::Sender<Status>,
     counters: Arc<Counters>,
     origin: Instant,
+    key: watch::Sender<Option<ManagedKey>>,
 ) -> SessionEnd {
     loop {
         let frame =
@@ -652,6 +702,9 @@ async fn read_loop<R: AsyncRead + Unpin, D: Device>(
                 });
             }
             Frame::Members(members) => status.send_modify(|s| s.members = members),
+            Frame::ManagedKey(update) if update.valid() => {
+                key.send_replace(Some(update));
+            }
             Frame::SshReply(mut reply) => {
                 reply.info = reply.info.filter(MemberSsh::valid);
                 status.send_modify(|s| s.ssh_reply = Some(Box::new(reply)));

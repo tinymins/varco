@@ -207,6 +207,7 @@ pub async fn prepare_assist(
             .store()
             .redeem_assist_ticket(&ticket_id, unix_now())
             .map_err(map_ticket_admit_error)?
+            .filter(|record| !record.controller)
             .ok_or_else(|| {
                 ApiError::new(
                     StatusCode::NOT_FOUND,
@@ -271,22 +272,33 @@ pub async fn download_assist(
     State(console): State<Arc<Console>>,
     Path((ticket_b64, file)): Path<(String, String)>,
 ) -> ApiResult<Response> {
+    let ticket_id: TicketId = B64
+        .decode(ticket_b64.trim())
+        .ok()
+        .and_then(|raw| raw.try_into().ok())
+        .ok_or_else(|| ApiError::bad_request("下载票据格式不正确"))?;
+    serve_ticket(&console, &file, ticket_id, false).await
+}
+
+/// Controller downloads come only through the scoped console endpoint, keeping
+/// the credential that grants private-key access out of public download URLs.
+pub(super) async fn serve_ticket(
+    console: &Console,
+    file: &str,
+    ticket_id: TicketId,
+    controller: bool,
+) -> ApiResult<Response> {
     let not_found = || ApiError::new(StatusCode::NOT_FOUND, "没有这个文件");
     let (name, ..) = CLIENTS
         .iter()
         .find(|(name, ..)| *name == file)
         .ok_or_else(not_found)?;
 
-    let ticket_id: TicketId = B64
-        .decode(ticket_b64.trim())
-        .ok()
-        .and_then(|raw| raw.try_into().ok())
-        .ok_or_else(|| ApiError::bad_request("下载票据格式不正确"))?;
-
     let record = console
         .store()
         .redeem_assist_ticket(&ticket_id, unix_now())
         .map_err(map_ticket_admit_error)?
+        .filter(|record| record.controller == controller)
         .ok_or_else(|| {
             ApiError::new(
                 StatusCode::NOT_FOUND,
@@ -321,12 +333,27 @@ pub async fn download_assist(
         .await
         .ok_or_else(not_found)?;
 
+    // A managed key can change after download, even for unsigned templates.
+    let prefix = if controller {
+        embed::CONTROL_PREFIX
+    } else {
+        embed::ASSIST_PREFIX
+    };
     if name.ends_with(".zip") {
-        return serve_assist_zip(&console, &path, name, &credential, &server, &ticket_id).await;
+        return serve_assist_zip(
+            console,
+            &path,
+            name,
+            &credential,
+            &ticket_id,
+            prefix,
+            record.managed,
+        )
+        .await;
     }
 
-    let meta = load_template_meta(&console, &path, &metadata).await?;
-    if !meta.formal_signature {
+    let meta = load_template_meta(console, &path, &metadata).await?;
+    if !record.managed && !meta.formal_signature {
         if let Some(offset) = meta.slot_offset {
             let embedded = build_embedded_for_slot(meta.embedded.as_ref(), &credential);
             let slot = embed::build_slot(&embedded).map_err(internal)?;
@@ -354,7 +381,8 @@ pub async fn download_assist(
     // Formally signed binary (e.g. Windows EV Authenticode) or a slotless stub: keep
     // the file bytes 100% untouched and deliver the ticket in the download filename.
     let token = ticket_token_for(meta.embedded.as_ref(), &server, &console.pin, &ticket_id)?;
-    let download_name = signed_download_name(name, &token);
+    let suffix = if name.ends_with(".exe") { ".exe" } else { "" };
+    let download_name = format!("{prefix}{token}{suffix}");
     let opened = tokio::fs::File::open(&path)
         .await
         .map_err(|_| not_found())?;
@@ -370,15 +398,15 @@ async fn serve_assist_zip(
     path: &FilePath,
     name: &str,
     credential: &Credential,
-    server: &str,
     ticket_id: &TicketId,
+    prefix: &'static str,
+    managed: bool,
 ) -> ApiResult<Response> {
     let _permit = console.zip_packs.acquire().await.map_err(internal)?;
     let zip_bytes = tokio::fs::read(path)
         .await
         .map_err(|_| ApiError::new(StatusCode::NOT_FOUND, "没有这个文件"))?;
     let credential = credential.clone();
-    let server = server.to_owned();
     let pin = console.pin;
     let ticket_id = *ticket_id;
     let base_name = name.to_owned();
@@ -386,9 +414,10 @@ async fn serve_assist_zip(
     let (download_name, out_bytes) =
         tokio::task::spawn_blocking(move || -> ApiResult<(String, Vec<u8>)> {
             let info = embed::inspect_macos_zip(&zip_bytes).map_err(internal)?;
-            if info.formal_signature {
-                let token = ticket_token_for(info.embedded.as_ref(), &server, &pin, &ticket_id)?;
-                let stem = format!("varco-assist-{token}");
+            if managed || info.formal_signature {
+                let token =
+                    ticket_token_for(info.embedded.as_ref(), &credential.server, &pin, &ticket_id)?;
+                let stem = format!("{prefix}{token}");
                 let out = embed::rename_macos_zip_bundle(&zip_bytes, &stem).map_err(internal)?;
                 Ok((format!("{stem}.zip"), out))
             } else {
@@ -476,14 +505,6 @@ fn assist_static_name(name: &str) -> String {
     match name.strip_prefix("varco-") {
         Some(rest) => format!("varco-assist-{rest}"),
         None => format!("varco-assist-{name}"),
-    }
-}
-
-fn signed_download_name(name: &str, token: &str) -> String {
-    if name.ends_with(".exe") {
-        format!("varco-assist-{token}.exe")
-    } else {
-        format!("varco-assist-{token}")
     }
 }
 

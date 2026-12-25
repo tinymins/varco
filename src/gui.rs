@@ -7,8 +7,10 @@ use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 use tokio::runtime::Handle;
 use varco::core::backend::{self, ClientRun, Connection};
-use varco::core::engine::{self, Phase, Status};
+use varco::core::engine::{Phase, Status};
 use varco::core::error::FailReason;
+use varco::core::managed::{Access, KeyWatch};
+use varco::core::ssh::identity::Identity;
 use varco::core::ssh::{self, store, SshService, SshState};
 use varco::credential::{compose, Credential};
 use varco::launch::{Launch, ResolvedTicket, Target};
@@ -105,7 +107,12 @@ fn turn_ssh_off(app: &App, runtime: &Handle, slot: &mut Option<SshService>) {
     app.set_ssh_fingerprint(SharedString::new());
 }
 
-fn member_clipboard(ip: Ipv4Addr, hostname: &str, ssh: Option<MemberSsh>) -> SharedString {
+fn member_clipboard(
+    ip: Ipv4Addr,
+    hostname: &str,
+    ssh: Option<MemberSsh>,
+    identity: Option<&Identity>,
+) -> SharedString {
     // Treat peer-provided names as untrusted even on comment lines: people
     // paste the entire block into terminals with different comment rules.
     let safe = |c: char| c.is_alphanumeric() || matches!(c, ' ' | '-' | '_' | '.');
@@ -121,8 +128,12 @@ fn member_clipboard(ip: Ipv4Addr, hostname: &str, ssh: Option<MemberSsh>) -> Sha
         } else {
             format!("{user}@{ip}")
         };
+        let option = identity
+            .filter(|id| id.public_key == info.authorized_key)
+            .map(|id| format!(" {}", id.ssh_option()))
+            .unwrap_or_default();
         text.push_str(&format!(
-            "\n# SSH 授权公钥 {}\n# SSH 主机指纹 {}\nssh -p {} {target}",
+            "\n# SSH 授权公钥 {}\n# SSH 主机指纹 {}\nssh{option} -p {} {target}",
             info.authorized_key, info.host_fingerprint, info.port
         ));
     }
@@ -136,9 +147,44 @@ struct Session {
     _credential_guard: Option<instance::SlotGuard>,
     /// The key this connection was started with: used, and never remembered.
     package_key: Option<String>,
+    key_watch: Option<KeyWatch>,
+    stopping_ssh: Option<tokio::task::JoinHandle<()>>,
     last_tx: u64,
     last_rx: u64,
     last_tick: Instant,
+}
+
+impl Session {
+    /// Keep processing GUI events while the previous listener and sessions
+    /// release the address. Multiple rotations during shutdown use the last key.
+    fn refresh_key(
+        &mut self,
+        app: &App,
+        runtime: &Handle,
+        service: &mut Option<SshService>,
+    ) -> anyhow::Result<()> {
+        let Some(watch) = &mut self.key_watch else {
+            return Ok(());
+        };
+        if let Some(key) = watch.refresh()? {
+            app.set_assist_ready(false);
+            self.package_key = Some(key.to_openssh()?);
+            if let Some(old) = service.take() {
+                self.stopping_ssh = Some(runtime.spawn(old.stop()));
+            }
+        }
+        if self
+            .stopping_ssh
+            .as_ref()
+            .is_some_and(|task| task.is_finished())
+        {
+            self.stopping_ssh = None;
+            let key = self.package_key.as_deref().expect("managed SSH public key");
+            app.set_ssh_pubkey(key.into());
+            *service = start_ssh(app, runtime, &self.connection, Some(key));
+        }
+        Ok(())
+    }
 }
 
 fn install_member_copy(
@@ -174,12 +220,16 @@ fn install_member_copy(
             app.invoke_member_copy_ready(
                 request,
                 member.ip,
-                member_clipboard(ip, &member.hostname, info),
+                member_clipboard(ip, &member.hostname, info, None),
             );
             return;
         }
 
         let query = connection.member_ssh(ip);
+        let identity = active
+            .key_watch
+            .as_ref()
+            .and_then(|watch| watch.identity.clone());
         let status = connection.status.clone();
         let stop = connection.stop.clone();
         let hostname = member.hostname.to_string();
@@ -198,7 +248,7 @@ fn install_member_copy(
                     app.invoke_member_copy_ready(
                         request,
                         ip.to_string().into(),
-                        member_clipboard(ip, &hostname, info),
+                        member_clipboard(ip, &hostname, info, identity.as_ref()),
                     );
                 }
             });
@@ -310,7 +360,9 @@ fn tick(
             app.set_busy(false);
             if assist {
                 let state = ssh_service.map(|s| s.state.borrow().clone());
-                if matches!(state, Some(SshState::Error(_)) | None) {
+                if session.stopping_ssh.is_none()
+                    && matches!(state, Some(SshState::Error(_)) | None)
+                {
                     // Without a working SSH server there is no assistance to offer.
                     let _ = session.connection.stop.send(true);
                     *slot = None;
@@ -820,7 +872,7 @@ impl SessionEnv {
     fn begin_credential(
         &self,
         app: &App,
-        credential: Credential,
+        access: Access,
         use_checkbox_ssh_only: bool,
         quit_if_duplicate: bool,
     ) {
@@ -828,7 +880,11 @@ impl SessionEnv {
         if slot.is_some() {
             return;
         }
-        let package_key = self.settings.granted_key(&credential);
+        let (computed, package_key) = access.settings(&self.settings);
+        let Access {
+            credential,
+            managed,
+        } = access;
         let assist_mode = package_key.is_some();
         app.set_assist_mode(assist_mode);
         let credential_guard = match self.instances.acquire_credential(&credential) {
@@ -849,7 +905,6 @@ impl SessionEnv {
         let ssh_only = if use_checkbox_ssh_only {
             app.get_ssh_only()
         } else {
-            let computed = self.settings.ssh_only_for(&credential);
             app.set_ssh_only(computed);
             computed
         };
@@ -858,6 +913,15 @@ impl SessionEnv {
         let resume = self.client_run.borrow().resume(&credential);
         let connection =
             backend::start_with_resume(&self.runtime, credential.clone(), ssh_only, resume);
+        let key_watch = match managed.map(|ticket| ticket.watch(&connection)).transpose() {
+            Ok(watch) => watch,
+            Err(_) => {
+                let _ = connection.stop.send(true);
+                app.set_busy(false);
+                app.set_error_text("无法保存控制端 SSH 密钥".into());
+                return;
+            }
+        };
         if let Some(key) = &package_key {
             show_key_validity(app, key);
             app.set_ssh_pubkey(key.as_str().into());
@@ -868,6 +932,8 @@ impl SessionEnv {
             credential,
             _credential_guard: credential_guard,
             package_key,
+            key_watch,
+            stopping_ssh: None,
             last_tx: 0,
             last_rx: 0,
             last_tick: Instant::now(),
@@ -879,7 +945,7 @@ fn begin_ticket_session(
     app: &App,
     runtime: &Handle,
     attempt_gen: &Rc<Cell<u64>>,
-    ticket_tx: &std::sync::mpsc::Sender<(u64, Result<Credential, FailReason>)>,
+    ticket_tx: &std::sync::mpsc::Sender<(u64, Result<Access, FailReason>)>,
     ticket: ResolvedTicket,
 ) {
     let gen = attempt_gen.get().wrapping_add(1);
@@ -891,7 +957,7 @@ fn begin_ticket_session(
     let weak = app.as_weak();
     let tx = ticket_tx.clone();
     runtime.spawn(async move {
-        let outcome = engine::redeem_ticket(&ticket.server, ticket.pin, &ticket.ticket).await;
+        let outcome = Access::redeem(&ticket).await;
         let _ = tx.send((gen, outcome));
         let _ = weak.upgrade_in_event_loop(|app| app.invoke_ticket_resolved());
     });
@@ -982,8 +1048,7 @@ pub fn run(runtime: Handle, launch: &Launch) -> Result<(), slint::PlatformError>
     let client_run: Rc<RefCell<ClientRun>> = Rc::default();
     let last_retry: Rc<RefCell<Option<PendingRetry>>> = Rc::default();
     let attempt_gen: Rc<Cell<u64>> = Rc::new(Cell::new(0));
-    let (ticket_tx, ticket_rx) =
-        std::sync::mpsc::channel::<(u64, Result<Credential, FailReason>)>();
+    let (ticket_tx, ticket_rx) = std::sync::mpsc::channel::<(u64, Result<Access, FailReason>)>();
     let ticked_for_key = Rc::new(Cell::new(false));
     let session_env = SessionEnv {
         runtime: runtime.clone(),
@@ -1015,8 +1080,8 @@ pub fn run(runtime: Handle, launch: &Launch) -> Result<(), slint::PlatformError>
             }
             let quit_if_duplicate = resolved_startup.replace(false);
             match outcome {
-                Ok(credential) => {
-                    resolved_env.begin_credential(&app, credential, false, quit_if_duplicate);
+                Ok(access) => {
+                    resolved_env.begin_credential(&app, access, false, quit_if_duplicate);
                 }
                 Err(reason) => {
                     show_assist_failure(&app, &reason);
@@ -1080,7 +1145,7 @@ pub fn run(runtime: Handle, launch: &Launch) -> Result<(), slint::PlatformError>
                 *confirm_retry.borrow_mut() = Some(PendingRetry::Code(code_str));
                 let gen = confirm_gen.get().wrapping_add(1);
                 confirm_gen.set(gen);
-                confirm_env.begin_credential(&app, credential, true, false);
+                confirm_env.begin_credential(&app, Access::direct(credential), true, false);
             }
             Ok(Target::Ticket(ticket)) => {
                 *confirm_retry.borrow_mut() = Some(PendingRetry::Ticket(ticket.clone()));
@@ -1226,18 +1291,27 @@ pub fn run(runtime: Handle, launch: &Launch) -> Result<(), slint::PlatformError>
     let timer = Timer::default();
     timer.start(TimerMode::Repeated, REFRESH, move || {
         if let Some(app) = weak.upgrade() {
-            {
-                let service = tick_service.borrow();
-                tick(
-                    &app,
-                    &mut tick_session.borrow_mut(),
-                    service.as_ref(),
-                    &tick_run,
-                );
-            }
+            let mut session = tick_session.borrow_mut();
             let mut service = tick_service.borrow_mut();
+            if let Some(active) = session.as_mut() {
+                if active
+                    .refresh_key(&app, &tick_runtime, &mut service)
+                    .is_err()
+                {
+                    let _ = active.connection.stop.send(true);
+                    if app.get_assist_mode() {
+                        set_assist_failure(&app, "更新 SSH 密钥失败", true);
+                    } else {
+                        app.set_error_text("更新 SSH 密钥失败".into());
+                    }
+                    app.set_joined(false);
+                    app.set_busy(false);
+                    *session = None;
+                }
+            }
+            tick(&app, &mut session, service.as_ref(), &tick_run);
             // Leaving the network takes the server with it.
-            if tick_session.borrow().is_none() {
+            if session.is_none() {
                 turn_ssh_off(&app, &tick_runtime, &mut service);
             } else if let Some(service) = service.as_ref() {
                 show_ssh(&app, service);

@@ -11,7 +11,8 @@ use super::error::FailReason;
 use super::netstack::NetstackFactory;
 use super::ssh::{store, SshService, SshState};
 use crate::credential::Credential;
-use crate::proto::SshQuery;
+use crate::embed::TicketId;
+use crate::proto::{ManagedKey, SshQuery};
 use russh::keys::ssh_key::LineEnding;
 use russh::keys::{PrivateKey, PublicKey};
 use serde::{Deserialize, Serialize};
@@ -35,6 +36,8 @@ struct Update {
     tx_bytes: u64,
     rx_bytes: u64,
     ssh: SshState,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    key: Option<ManagedKey>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -54,6 +57,7 @@ enum Request {
     },
     SshOff,
     Query(SshQuery),
+    WatchKey(TicketId),
 }
 
 pub fn is_root() -> bool {
@@ -67,9 +71,15 @@ pub fn is_root() -> bool {
 pub(crate) struct SshLink {
     requests: mpsc::UnboundedSender<Request>,
     state: watch::Receiver<SshState>,
+    key: watch::Receiver<Option<ManagedKey>>,
 }
 
 impl SshLink {
+    pub(crate) fn watch_key(&self, ticket: TicketId) -> watch::Receiver<Option<ManagedKey>> {
+        let _ = self.requests.send(Request::WatchKey(ticket));
+        self.key.clone()
+    }
+
     pub(crate) fn query(&self, query: SshQuery) {
         let _ = self.requests.send(Request::Query(query));
     }
@@ -110,11 +120,13 @@ pub fn start_elevated_with_resume(
     let counters = Arc::new(Counters::default());
     let (requests, requests_rx) = mpsc::unbounded_channel();
     let (ssh_tx, ssh_state) = watch::channel(SshState::Off);
+    let (key_tx, key) = watch::channel(None);
     let task_counters = counters.clone();
     runtime.spawn(async move {
         let reports = GuiReports {
             status: &status_tx,
             ssh: &ssh_tx,
+            key: &key_tx,
         };
         let final_status = supervise(
             credential,
@@ -137,6 +149,7 @@ pub fn start_elevated_with_resume(
         ssh: SshHost::Helper(SshLink {
             requests,
             state: ssh_state,
+            key,
         }),
     }
 }
@@ -256,10 +269,14 @@ impl Reports for watch::Sender<Status> {
 struct GuiReports<'a> {
     status: &'a watch::Sender<Status>,
     ssh: &'a watch::Sender<SshState>,
+    key: &'a watch::Sender<Option<ManagedKey>>,
 }
 
 impl Reports for GuiReports<'_> {
     fn report(&self, update: Update) {
+        if let Some(key) = update.key {
+            self.key.send_replace(Some(key));
+        }
         self.ssh.send_if_modified(|current| {
             let changed = *current != update.ssh;
             *current = update.ssh;
@@ -436,6 +453,7 @@ where
             tx_bytes: 0,
             rx_bytes: 0,
             ssh: SshState::Off,
+            key: None,
         };
         if let Ok(line) = serde_json::to_string(&update) {
             let _ = send_line(&mut writer, &line).await;
@@ -447,10 +465,15 @@ where
     let mut status = connection.status.clone();
     let counters = &connection.counters;
     let mut server = Server::Off;
+    let mut keys: Option<watch::Receiver<Option<ManagedKey>>> = None;
     let mut engine_done = false;
     let mut ticker = tokio::time::interval(REPORT_INTERVAL);
     loop {
+        let mut key = None;
         tokio::select! {
+            Ok(()) = async { keys.as_mut().unwrap().changed().await }, if keys.is_some() => {
+                key = keys.as_mut().unwrap().borrow_and_update().clone();
+            }
             _ = ticker.tick() => {}
             _ = status.changed() => {}
             _ = server.changed() => {}
@@ -475,6 +498,7 @@ where
                     }
                     Ok(Request::SshOff) => server.turn_off().await,
                     Ok(Request::Query(query)) => connection.query_ssh(query),
+                    Ok(Request::WatchKey(ticket)) => keys = Some(connection.watch_key(ticket)),
                     Err(_) => continue,
                 }
             }
@@ -484,6 +508,7 @@ where
             tx_bytes: counters.tx_bytes.load(Ordering::Relaxed),
             rx_bytes: counters.rx_bytes.load(Ordering::Relaxed),
             ssh: server.state(),
+            key,
         };
         let Ok(line) = serde_json::to_string(&update) else {
             continue;

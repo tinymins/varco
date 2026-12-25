@@ -17,6 +17,7 @@ use std::path::Path;
 
 pub const SLOT_SIZE: usize = 4096;
 pub const ASSIST_PREFIX: &str = "varco-assist-";
+pub const CONTROL_PREFIX: &str = "varco-control-";
 pub type TicketId = [u8; 16];
 
 const MARKER_LEN: usize = 16;
@@ -984,7 +985,13 @@ pub fn encode_full_ticket(
 
 pub fn parse_ticket_token(input: &str) -> Result<ParsedTicket, TicketError> {
     let trimmed = input.trim();
-    let token = strip_assist_prefix(trimmed).unwrap_or(trimmed);
+    let token = [ASSIST_PREFIX, CONTROL_PREFIX]
+        .into_iter()
+        .find_map(|prefix| {
+            let (start, rest) = trimmed.split_at_checked(prefix.len())?;
+            start.eq_ignore_ascii_case(prefix).then_some(rest)
+        })
+        .unwrap_or(trimmed);
     let raw = B64.decode(token).map_err(|_| TicketError::Encoding)?;
     if raw.len() < 1 + 16 + CHECKSUM_LEN {
         return Err(TicketError::Length);
@@ -1017,20 +1024,14 @@ pub fn parse_ticket_token(input: &str) -> Result<ParsedTicket, TicketError> {
     }
 }
 
-fn strip_assist_prefix(text: &str) -> Option<&str> {
-    if text.len() < ASSIST_PREFIX.len() || !text.is_char_boundary(ASSIST_PREFIX.len()) {
-        return None;
-    }
-    text[..ASSIST_PREFIX.len()]
-        .eq_ignore_ascii_case(ASSIST_PREFIX)
-        .then(|| &text[ASSIST_PREFIX.len()..])
-}
-
-/// Extracts a ticket from a filename such as `varco-assist-xxx.exe`, tolerating
+/// The server determines the role from the ticket, never from the filename.
+/// Extracts a ticket from a filename such as `varco-control-xxx.exe`, tolerating
 /// browser and chat suffixes like ` (1)`, `(1)`, `（1）`, ` - 副本`, or `-1`.
 pub fn extract_ticket_from_name(name: &str) -> Option<ParsedTicket> {
     let lower = name.to_ascii_lowercase();
-    let start = lower.find(ASSIST_PREFIX)? + ASSIST_PREFIX.len();
+    let start = [ASSIST_PREFIX, CONTROL_PREFIX]
+        .into_iter()
+        .find_map(|prefix| lower.find(prefix).map(|pos| pos + prefix.len()))?;
     let tail = &name[start..];
     let end = tail
         .find(|c: char| !(c.is_ascii_alphanumeric() || c == '-' || c == '_'))

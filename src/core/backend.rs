@@ -5,7 +5,8 @@ use super::netstack::NetstackFactory;
 use super::ssh::{ListenSource, SshService};
 use super::tun::TunFactory;
 use crate::credential::{generate_secret, Credential, Secret};
-use crate::proto::{MemberSsh, SshQuery};
+use crate::embed::TicketId;
+use crate::proto::{ManagedKey, MemberSsh, SshQuery};
 use russh::keys::{PrivateKey, PublicKey};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
@@ -82,6 +83,15 @@ pub(crate) enum SshHost {
 }
 
 impl Connection {
+    /// Follow the managed ticket used to join this session, including reconnects.
+    pub fn watch_key(&self, ticket: TicketId) -> watch::Receiver<Option<ManagedKey>> {
+        match &self.ssh {
+            SshHost::InProcess(_, directory) => directory.watch_key(ticket),
+            #[cfg(unix)]
+            SshHost::Helper(link) => link.watch_key(ticket),
+        }
+    }
+
     /// Each click has a fresh ID so a late reply can never satisfy a later one.
     pub fn member_ssh(
         &self,

@@ -7,8 +7,8 @@ use crate::core::device;
 use crate::credential::{decode_secret, encode_secret};
 use crate::embed::TicketId;
 use crate::proto::{
-    read_frame, write_frame, Frame, Hello, RedeemTicket, RejectReason, SshReply, TicketRedeemed,
-    Welcome, MAX_CLIENT_FRAME, MTU, VERSION,
+    read_frame, write_frame, Frame, Hello, ManagedKey, RedeemTicket, RejectReason, SshReply,
+    TicketRedeemed, Welcome, MAX_CLIENT_FRAME, MTU, VERSION,
 };
 use crate::tls;
 use anyhow::{Context, Result};
@@ -19,12 +19,12 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use store::{
-    unix_now, AdmitError, NewConnection, Reservation, Store, UseDetails, WorkspaceId,
-    SETTING_RELAY_LISTEN,
+    unix_now, AdmitError, AssistTicketRecord, NewConnection, Reservation, Store, UseDetails,
+    WorkspaceId, SETTING_RELAY_LISTEN,
 };
 use tokio::io::{split, AsyncRead, AsyncWrite, ReadHalf, WriteHalf};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::Semaphore;
+use tokio::sync::{mpsc, oneshot, Semaphore};
 use tokio_rustls::TlsAcceptor;
 use tracing::{debug, error, info, warn};
 
@@ -315,15 +315,34 @@ enum AdmitOutcome<S> {
     Rejected,
 }
 
-fn resolve_ticket(hub: &Hub, req: &RedeemTicket, peer: IpAddr) -> Result<TicketRedeemed, Refusal> {
+fn ticket_id(req: &RedeemTicket) -> Result<TicketId, Refusal> {
     if req.version != VERSION {
         return Err(RejectReason::UnsupportedVersion.into());
     }
-    let ticket: TicketId = B64
-        .decode(req.ticket.trim())
+    B64.decode(req.ticket.trim())
         .ok()
         .and_then(|raw| raw.try_into().ok())
-        .ok_or(RejectReason::InvalidCredential)?;
+        .ok_or(RejectReason::InvalidCredential.into())
+}
+
+fn managed_key(store: &Store, record: AssistTicketRecord) -> Result<Frame, Refusal> {
+    let (ssh_pubkey, ssh_private_key) = if record.controller {
+        (None, store.controller_key(&record.ticket)?)
+    } else {
+        (record.ssh_pubkey, None)
+    };
+    if ssh_pubkey.is_none() && ssh_private_key.is_none() {
+        return Err(RejectReason::InvalidCredential.into());
+    }
+    Ok(Frame::ManagedKey(ManagedKey {
+        secret: encode_secret(&record.secret),
+        ssh_pubkey,
+        ssh_private_key,
+    }))
+}
+
+fn resolve_ticket(hub: &Hub, req: &RedeemTicket, peer: IpAddr) -> Result<Frame, Refusal> {
+    let ticket = ticket_id(req)?;
     let store = hub.store().ok_or(RejectReason::InvalidCredential)?;
     let now = unix_now();
     let record = match store.redeem_assist_ticket(&ticket, now) {
@@ -346,10 +365,13 @@ fn resolve_ticket(hub: &Hub, req: &RedeemTicket, peer: IpAddr) -> Result<TicketR
     if store.blocked(record.workspace_id, "", None, peer, now)? {
         return Err(RejectReason::Removed.into());
     }
-    Ok(TicketRedeemed {
+    if record.managed {
+        return managed_key(store, record);
+    }
+    Ok(Frame::TicketRedeemed(TicketRedeemed {
         secret: encode_secret(&record.secret),
         ssh_pubkey: record.ssh_pubkey,
-    })
+    }))
 }
 
 async fn admit(
@@ -364,7 +386,7 @@ async fn admit(
         Frame::Hello(hello) => hello,
         Frame::RedeemTicket(req) => match resolve_ticket(hub, &req, peer) {
             Ok(redeemed) => {
-                write_frame(&mut writer, &Frame::TicketRedeemed(redeemed)).await?;
+                write_frame(&mut writer, &redeemed).await?;
                 return Ok(AdmitOutcome::TicketRedeemed);
             }
             Err(Refusal::Reject(reason)) => {
@@ -483,7 +505,8 @@ where
             .inspect_err(|detail| warn!(%detail, "connection not recorded"))
             .ok()
     });
-    let (reply_tx, reply_rx) = tokio::sync::mpsc::channel(8);
+    let (reply_tx, reply_rx) = mpsc::channel(8);
+    let (subscribe, subscription) = oneshot::channel();
     let packets = std::mem::replace(&mut session.rx, tokio::sync::mpsc::channel(1).1);
     let members = session.members.clone();
     let network = session.network.clone();
@@ -495,7 +518,7 @@ where
         ip,
         session.session_id,
         reader,
-        reply_tx,
+        (reply_tx.clone(), subscribe),
         first,
     ));
     let mut write_task = tokio::spawn(write_loop(
@@ -509,6 +532,7 @@ where
     tokio::select! {
         _ = &mut read_task => {}
         _ = &mut write_task => {}
+        _ = push_keys(&hub, &session, &code_id, subscription, reply_tx) => {}
         _ = kick.notified() => debug!(ip = %session.ip, "disconnected by a newer connection or the console"),
     }
     read_task.abort();
@@ -522,15 +546,49 @@ where
     info!(network = %session.network_name, hostname = %session.hostname, ip = %session.ip, "member offline");
 }
 
+/// The session already paid for its Code use. Only its exact managed ticket
+/// determines which key it receives. Re-read on subscribe (also on reconnect)
+/// and on every rotation. Notify retains a permit if a rotation races the read.
+async fn push_keys(
+    hub: &Hub,
+    session: &Session,
+    code_id: &str,
+    subscription: oneshot::Receiver<TicketId>,
+    replies: mpsc::Sender<Frame>,
+) {
+    let (Ok(ticket), Some(store)) = (subscription.await, hub.store()) else {
+        return;
+    };
+    loop {
+        let Ok(Some(record)) = store.find_assist_ticket(&ticket) else {
+            return;
+        };
+        if !record.managed
+            || record.workspace_id != session.network.id()
+            || record.code_id != code_id
+        {
+            return;
+        }
+        let Ok(frame) = managed_key(store, record) else {
+            return;
+        };
+        if replies.send(frame).await.is_err() {
+            return;
+        }
+        session.key_changed.notified().await;
+    }
+}
+
 async fn read_loop<R: AsyncRead + Unpin>(
     network: Arc<Network>,
     traffic: Arc<Traffic>,
     ip: std::net::Ipv4Addr,
     session_id: u64,
     mut reader: R,
-    replies: tokio::sync::mpsc::Sender<Frame>,
+    (replies, subscribe): (mpsc::Sender<Frame>, oneshot::Sender<TicketId>),
     mut first: Option<Frame>,
 ) {
+    let mut subscribe = Some(subscribe);
     loop {
         let frame = if let Some(frame) = first.take() {
             frame
@@ -563,6 +621,12 @@ async fn read_loop<R: AsyncRead + Unpin>(
                 let _ = replies.try_send(Frame::Pong(nonce));
             }
             Frame::SshUpdate(ssh) => network.set_ssh(ip, session_id, ssh),
+            Frame::RedeemTicket(req) => {
+                let (Some(tx), Ok(ticket)) = (subscribe.take(), ticket_id(&req)) else {
+                    return;
+                };
+                let _ = tx.send(ticket);
+            }
             Frame::SshQuery(query) => {
                 let info = network.member_ssh(query.ip);
                 let _ = replies.try_send(Frame::SshReply(SshReply { query, info }));

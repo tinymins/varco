@@ -43,6 +43,7 @@ struct Live {
     ssh: Option<MemberSsh>,
     tx: mpsc::Sender<Bytes>,
     kick: Arc<Notify>,
+    key_changed: Arc<Notify>,
     traffic: Arc<Traffic>,
 }
 
@@ -118,6 +119,7 @@ pub struct Session {
     pub hostname: String,
     pub rx: mpsc::Receiver<Bytes>,
     pub kick: Arc<Notify>,
+    pub(super) key_changed: Arc<Notify>,
     pub members: watch::Receiver<Arc<Vec<Member>>>,
     pub traffic: Arc<Traffic>,
 }
@@ -389,6 +391,7 @@ impl Hub {
         let hostname = sanitize_hostname(hostname);
         let (tx, rx) = mpsc::channel(SESSION_QUEUE);
         let kick = Arc::new(Notify::new());
+        let key_changed = Arc::new(Notify::new());
         let traffic = Arc::new(Traffic::default());
         let mut guard = net.state.lock().expect("hub lock poisoned");
         let state = &mut *guard;
@@ -406,6 +409,7 @@ impl Hub {
             ssh: None,
             tx,
             kick: kick.clone(),
+            key_changed: key_changed.clone(),
             traffic: traffic.clone(),
         };
         match state.leases.get_mut(client_id) {
@@ -446,6 +450,7 @@ impl Hub {
             hostname,
             rx,
             kick,
+            key_changed,
             traffic,
         })
     }
@@ -528,6 +533,19 @@ impl Hub {
         self.require_store()?.delete_code(workspace, id)?;
         self.disconnect_code(workspace, id);
         Ok(())
+    }
+
+    pub fn notify_key_change(&self, workspace: WorkspaceId, code: &str) {
+        if let Some(network) = self.network(workspace) {
+            let state = network.state.lock().expect("hub lock poisoned");
+            for lease in state.leases.values() {
+                if lease.details.code.as_deref() == Some(code) {
+                    if let Some(live) = &lease.live {
+                        live.key_changed.notify_one();
+                    }
+                }
+            }
+        }
     }
 
     fn disconnect_code(&self, workspace: WorkspaceId, id: &str) {

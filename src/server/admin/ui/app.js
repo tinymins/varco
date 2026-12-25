@@ -72,6 +72,7 @@ const ACTIONS = {
   update_settings: "修改服务设置", create_workspace: "创建工作区", update_workspace: "修改工作区", delete_workspace: "删除工作区",
   delete_user: "删除账号", reset_password: "重置密码", add_admin: "添加管理员", remove_admin: "移除管理员", set_role: "修改角色",
   create_code: "生成 Code", update_code: "修改 Code", delete_code: "删除 Code",
+  create_managed_key: "生成托管密钥", rotate_managed_key: "更换托管密钥", download_controller: "下载控制端",
   copy_code: "复制 Code", copy_token: "复制 Token", add_ssh_key: "添加 SSH 公钥", delete_ssh_key: "删除 SSH 公钥",
   kick: "踢出", unkick: "解除踢出", add_ban: "拉黑", remove_ban: "解除拉黑", create_token: "创建 Token", delete_token: "删除 Token",
 };
@@ -497,20 +498,26 @@ function packageActionsFor({ code, ticket }, clients, hasSshKey) {
   });
   if (!clients.length) return [linkHolder, copyLink];
 
-  const trigger = button(hasSshKey ? "下载协助包" : "下载入网包", { size: "sm", icon: "chevron" });
+  const trigger = packageButton(clients, hasSshKey ? "下载协助包" : "下载入网包",
+    hasSshKey ? "选择客户系统（含 SSH 公钥）" : "选择客户系统（仅入网）", async (file) => {
+      const payload = ticket ? { ticket } : { code };
+      const prepared = await api("POST", "downloads/prepare", payload);
+      return rootHref("downloads/assist/" + encodeURIComponent(prepared.ticket) + "/" + encodeURIComponent(file));
+    });
+  return [linkHolder, copyLink, trigger];
+}
+
+function packageButton(clients, label, title, hrefForFile) {
+  const trigger = button(label, { size: "sm", icon: "chevron" });
   dropdownMenu(trigger, [{
-    title: hasSshKey ? "选择客户系统（含 SSH 公钥）" : "选择客户系统（仅入网）",
+    title,
     items: clients.map((c) => ({
       label: c.platform + " · " + c.arch,
       hint: bytes(c.size),
       onselect: async () => {
         try {
           setBusy(trigger, true);
-          const payload = ticket ? { ticket } : { code };
-          const prepared = await api("POST", "downloads/prepare", payload);
-          const link = el("a", {
-            href: rootHref("downloads/assist/" + encodeURIComponent(prepared.ticket) + "/" + encodeURIComponent(c.file)),
-          });
+          const link = el("a", { href: await hrefForFile(c.file) });
           document.body.append(link);
           link.click();
           link.remove();
@@ -522,10 +529,44 @@ function packageActionsFor({ code, ticket }, clients, hasSshKey) {
       },
     })),
   }]);
-  return [linkHolder, copyLink, trigger];
+  return trigger;
 }
 
-async function showCodeCopies(id) {
+function managedKeyRow(id, shown, clients, useIp) {
+  const path = wsPath("/codes/" + id);
+  const change = (action) => api("PATCH", path, { managed_key: action });
+  const label = (title, hint, ...actions) => el("div", { class: "secret-head" },
+    el("div", { class: "secret-label" }, el("strong", {}, title), el("span", { class: "secret-hint" }, hint)),
+    el("div", { class: "secret-actions" }, actions));
+  if (!shown.managed) {
+    return label("托管 SSH 密钥", "服务器为此 Code 生成一对密钥，控制端与协助端自动同步。",
+      button("生成密钥", { size: "sm", disabled: !shown.ticket, onclick: async () => {
+        await change("create");
+        await showCodeCopies(id, useIp);
+      } }));
+  }
+  const rotate = button("更换密钥", { size: "sm", onclick: () => dialog({
+    title: "更换托管密钥",
+    message: "在线设备将自动更新，当前 SSH 连接可能中断。已分发的控制端仍可使用。",
+    confirmLabel: "更换密钥",
+    action: () => change("rotate"),
+    after: () => {
+      toast("已更换密钥", "success");
+      showCodeCopies(id, useIp).catch((error) => toast(error.message, "error"));
+    },
+  }) });
+  return el("div", { class: "secret-row" },
+    label("托管 SSH 密钥", shown.managed.fingerprint, rotate),
+    shown.ticket ? [
+      label("控制端", "可获取此密钥的私钥，仅发给受信任的运营人员。",
+        clients.length ? packageButton(clients, "下载控制端", "选择运营人员的系统",
+          (file) => rootHref("api/" + path + "/copies?controller=" + encodeURIComponent(file) + "&ip=" + useIp)) : null),
+      label("被控端", "将协助链接或协助包发给客户。",
+        packageActionsFor({ ticket: shown.managed.assist_ticket }, clients, true)),
+    ] : el("p", { class: "muted" }, "此 Code 已过期或次数已用完，无法分发。"));
+}
+
+async function showCodeCopies(id, preferIp = false) {
   const [copies, catalog] = await Promise.all([
     api("GET", wsPath("/codes/" + id + "/copies")),
     api("GET", "downloads").catch(() => ({ clients: [] })),
@@ -543,6 +584,7 @@ async function showCodeCopies(id) {
           secret: shown.code,
           actions: packageActionsFor(shown, clients, false),
         }),
+        managedKeyRow(id, shown, clients, useIp),
         copies.keyed.length
           ? el("p", { class: "muted" }, "需要远程协助时，选择下方对应的 SSH 公钥，将协助链接或协助包发给客户。")
           : el("p", { class: "muted" }, "在“我的账号设置”里添加 SSH 公钥后，这里会多出对应的快速援助包与联合 Code。"),
@@ -558,7 +600,7 @@ async function showCodeCopies(id) {
       button("域名 " + copies.server, { id: "address-domain", size: "sm", variant: useIp ? undefined : "primary", onclick: () => draw(false) }),
       button("IP " + copies.ip.address, { id: "address-ip", size: "sm", variant: useIp ? "primary" : undefined, onclick: () => draw(true) }));
   };
-  draw(false);
+  draw(preferIp && !!copies.ip);
   sheet({ title: "复制 Code 与分发入网包、协助包" },
     copies.ip && [modes, el("p", { class: "muted" }, "对方 DNS 有故障时发 IP 版。服务器换 IP 后，IP 版 Code 会连不上。")],
     copies.ip_error && notice(copies.ip_error, "warn"),

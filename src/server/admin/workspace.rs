@@ -12,6 +12,7 @@ use crate::server::store::{
 };
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
 use axum::Json;
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD as B64, Engine};
 use serde::{Deserialize, Serialize};
@@ -225,6 +226,28 @@ pub struct KeyedCode {
     ticket: Option<String>,
 }
 
+#[derive(Serialize)]
+struct ManagedCopies {
+    fingerprint: String,
+    assist_ticket: String,
+}
+
+fn managed_copies(
+    store: &Store,
+    workspace: WorkspaceId,
+    code: &str,
+    server: Option<&str>,
+) -> ApiResult<Option<ManagedCopies>> {
+    let Some(tickets) = store.managed_tickets(workspace, code, server)? else {
+        return Ok(None);
+    };
+    let public = ssh_store::parse_public_key(&tickets.public_key).map_err(internal)?;
+    Ok(Some(ManagedCopies {
+        fingerprint: ssh_store::fingerprint(&public),
+        assist_ticket: B64.encode(tickets.assist_ticket),
+    }))
+}
+
 /// The same Codes pointing straight at an IP, for machines whose DNS is broken.
 #[derive(Serialize)]
 pub struct IpCopies {
@@ -232,6 +255,7 @@ pub struct IpCopies {
     code: String,
     ticket: Option<String>,
     keyed: Vec<KeyedCode>,
+    managed: Option<ManagedCopies>,
 }
 
 /// The Code as it is, and once for each of the caller's own SSH keys. A token
@@ -242,6 +266,7 @@ pub struct CodeCopies {
     code: String,
     ticket: Option<String>,
     keyed: Vec<KeyedCode>,
+    managed: Option<ManagedCopies>,
     /// Absent when the address already is an IP, or none could be found.
     ip: Option<IpCopies>,
     /// Why none could be found.
@@ -316,11 +341,19 @@ async fn direct_ip(
     chosen.map(|ip| Some(ip.to_string())).ok_or_else(failed)
 }
 
+#[derive(Deserialize)]
+pub struct CopyOptions {
+    controller: Option<String>,
+    #[serde(default)]
+    ip: bool,
+}
+
 pub async fn code_copies(
     State(console): State<Arc<Console>>,
     scoped: Scoped,
     Path((_, code)): Path<(WorkspaceId, String)>,
-) -> ApiResult<Json<CodeCopies>> {
+    Query(options): Query<CopyOptions>,
+) -> ApiResult<Response> {
     let id = scoped.workspace.id;
     let store = console.store();
     let now = unix_now();
@@ -332,29 +365,63 @@ pub async fn code_copies(
         ssh_pubkey: None,
     };
     let default_addr = credential.server.clone();
+    let direct = if options.controller.is_none() || options.ip {
+        let configured = store.setting(SETTING_PUBLIC_IP)?;
+        direct_ip(&credential.server, configured).await
+    } else {
+        Ok(None)
+    };
+    let (direct, ip_error) = match direct {
+        Ok(Some(ip)) => (
+            Some(
+                credential
+                    .clone()
+                    .with_address(Some(&ip), None)
+                    .map_err(internal)?,
+            ),
+            None,
+        ),
+        Ok(None) => (None, None),
+        Err(message) => (None, Some(message)),
+    };
+    if let Some(file) = options.controller {
+        let server = if options.ip {
+            Some(
+                direct
+                    .as_ref()
+                    .ok_or_else(|| ApiError::bad_request("没有可用的 IP 地址"))?
+                    .server
+                    .as_str(),
+            )
+        } else {
+            None
+        };
+        let tickets = store
+            .managed_tickets(id, &code, server)?
+            .ok_or_else(ApiError::not_found)?;
+        let download =
+            super::downloads::serve_ticket(&console, &file, tickets.controller_ticket, true)
+                .await?;
+        console.audit(&scoped.actor, Some(id), "download_controller", &code);
+        return Ok(download);
+    }
     let keys = match scoped.actor.user {
         Some(user) => store.ssh_keys(user)?,
         None => Vec::new(),
     };
     let ticket = ticket_for(store, &credential, &default_addr, now)?;
     let keyed = keyed_codes(store, &credential, &default_addr, &keys, now)?;
-    let configured = store.setting(SETTING_PUBLIC_IP)?;
-    let (ip, ip_error) = match direct_ip(&credential.server, configured).await {
-        Ok(None) => (None, None),
-        Err(message) => (None, Some(message)),
-        Ok(Some(ip)) => {
-            let direct = credential
-                .clone()
-                .with_address(Some(&ip), None)
-                .map_err(internal)?;
-            let copies = IpCopies {
-                address: direct.server.clone(),
-                code: direct.encode(),
-                ticket: ticket_for(store, &direct, &default_addr, now)?,
-                keyed: keyed_codes(store, &direct, &default_addr, &keys, now)?,
-            };
-            (Some(copies), None)
-        }
+    let managed = managed_copies(store, id, &code, None)?;
+    let ip = if let Some(direct) = direct {
+        Some(IpCopies {
+            address: direct.server.clone(),
+            code: direct.encode(),
+            ticket: ticket_for(store, &direct, &default_addr, now)?,
+            keyed: keyed_codes(store, &direct, &default_addr, &keys, now)?,
+            managed: managed_copies(store, id, &code, Some(&direct.server))?,
+        })
+    } else {
+        None
     };
     console.audit(&scoped.actor, Some(id), "copy_code", &code);
     Ok(Json(CodeCopies {
@@ -362,9 +429,18 @@ pub async fn code_copies(
         server: credential.server,
         ticket,
         keyed,
+        managed,
         ip,
         ip_error,
-    }))
+    })
+    .into_response())
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum ManagedKeyAction {
+    Create,
+    Rotate,
 }
 
 #[derive(Deserialize)]
@@ -372,6 +448,7 @@ pub struct CodeChange {
     note: Option<String>,
     /// Counted from now. Empty removes the deadline.
     duration: Option<String>,
+    managed_key: Option<ManagedKeyAction>,
 }
 
 pub async fn update_code(
@@ -381,6 +458,24 @@ pub async fn update_code(
     Json(body): Json<CodeChange>,
 ) -> ApiResult<StatusCode> {
     let id = scoped.workspace.id;
+    if let Some(action) = body.managed_key {
+        if body.note.is_some() || body.duration.is_some() {
+            return Err(ApiError::bad_request("请单独操作托管密钥"));
+        }
+        let audit = match action {
+            ManagedKeyAction::Create => {
+                console.store().create_managed_key(id, &code)?;
+                "create_managed_key"
+            }
+            ManagedKeyAction::Rotate => {
+                console.store().rotate_managed_key(id, &code)?;
+                console.hub.notify_key_change(id, &code);
+                "rotate_managed_key"
+            }
+        };
+        console.audit(&scoped.actor, Some(id), audit, &code);
+        return Ok(StatusCode::NO_CONTENT);
+    }
     let expiry = match body.duration.as_deref() {
         Some(text) => Some(deadline(Some(text), unix_now())?),
         None => None,

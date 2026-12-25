@@ -25,6 +25,7 @@ const T_TICKET_REDEEMED: u8 = 9;
 const T_SSH_UPDATE: u8 = 10;
 const T_SSH_QUERY: u8 = 11;
 const T_SSH_REPLY: u8 = 12;
+const T_MANAGED_KEY: u8 = 13;
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Hello {
@@ -118,6 +119,7 @@ pub enum Frame {
     SshReply(SshReply),
     RedeemTicket(RedeemTicket),
     TicketRedeemed(TicketRedeemed),
+    ManagedKey(ManagedKey),
 }
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -149,6 +151,23 @@ impl fmt::Debug for TicketRedeemed {
     }
 }
 
+/// A managed ticket grants exactly one side of the key pair. Sent only on
+/// the TLS stream that presented the ticket, never in the member directory.
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ManagedKey {
+    pub secret: String,
+    pub ssh_pubkey: Option<String>,
+    pub ssh_private_key: Option<String>,
+}
+
+impl fmt::Debug for ManagedKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ManagedKey")
+            .field("controller", &self.ssh_private_key.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
 fn invalid(message: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message.into())
 }
@@ -172,6 +191,7 @@ impl Frame {
             Frame::SshReply(v) => (T_SSH_REPLY, Some(serde_json::to_vec(v)?)),
             Frame::RedeemTicket(v) => (T_REDEEM_TICKET, Some(serde_json::to_vec(v)?)),
             Frame::TicketRedeemed(v) => (T_TICKET_REDEEMED, Some(serde_json::to_vec(v)?)),
+            Frame::ManagedKey(v) => (T_MANAGED_KEY, Some(serde_json::to_vec(v)?)),
             Frame::Packet(_) => (T_PACKET, None),
             Frame::Ping(_) => (T_PING, None),
             Frame::Pong(_) => (T_PONG, None),
@@ -220,6 +240,7 @@ impl Frame {
             T_PONG => Frame::Pong(nonce(&body)?),
             T_REDEEM_TICKET => Frame::RedeemTicket(serde_json::from_slice(&body)?),
             T_TICKET_REDEEMED => Frame::TicketRedeemed(serde_json::from_slice(&body)?),
+            T_MANAGED_KEY => Frame::ManagedKey(serde_json::from_slice(&body)?),
             other => return Err(invalid(format!("unknown frame type {other}"))),
         })
     }

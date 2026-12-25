@@ -13,7 +13,7 @@ pub use accounts::{
 };
 pub use codes::{
     AdmitError, AdmittedCode, AssistTicketRecord, CodeLimits, CodeRecord, CodeStatus, CodeUse,
-    Reservation, UseDetails,
+    ManagedTickets, Reservation, UseDetails,
 };
 pub use records::{AuditEntry, Ban, BanTarget, ConnectionRecord, Kicked, NewConnection};
 
@@ -46,7 +46,21 @@ pub const SETTING_PUBLIC_IP: &str = "public_ip";
 pub const SETTING_RELAY_LISTEN: &str = "relay_listen";
 pub const SETTING_HISTORY_DAYS: &str = "history_days";
 
-const SCHEMA_VERSION: i64 = 3;
+const SCHEMA_VERSION: i64 = 4;
+const MIGRATE_V3_TO_V4: &str = "
+CREATE TABLE managed_keys (
+    code_id TEXT PRIMARY KEY REFERENCES codes ON DELETE CASCADE,
+    public_key TEXT NOT NULL,
+    private_key TEXT NOT NULL
+);
+CREATE TABLE managed_tickets (
+    code_id TEXT NOT NULL REFERENCES managed_keys ON DELETE CASCADE,
+    server_override TEXT NOT NULL,
+    controller_ticket BLOB NOT NULL UNIQUE,
+    assist_ticket BLOB NOT NULL UNIQUE,
+    PRIMARY KEY (code_id, server_override)
+);
+";
 const MIGRATE_V2_TO_V3: &str = "
 CREATE TABLE assist_tickets (
     id TEXT PRIMARY KEY,
@@ -335,17 +349,16 @@ impl Store {
         db.busy_timeout(std::time::Duration::from_secs(5))?;
         let version: i64 = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
         match version {
-            0 => {
+            0 | 2 | 3 => {
+                let base = match version {
+                    0 => SCHEMA,
+                    2 => MIGRATE_V2_TO_V3,
+                    _ => "",
+                };
                 db.execute_batch(&format!(
-                    "BEGIN; {SCHEMA} PRAGMA user_version = {SCHEMA_VERSION}; COMMIT;"
+                    "BEGIN; {base} {MIGRATE_V3_TO_V4} PRAGMA user_version = {SCHEMA_VERSION}; COMMIT;"
                 ))
-                .with_context(|| format!("creating tables in {}", path.display()))?;
-            }
-            2 => {
-                db.execute_batch(&format!(
-                    "BEGIN; {MIGRATE_V2_TO_V3} PRAGMA user_version = {SCHEMA_VERSION}; COMMIT;"
-                ))
-                .with_context(|| format!("upgrading tables in {}", path.display()))?;
+                .with_context(|| format!("initializing tables in {}", path.display()))?;
             }
             SCHEMA_VERSION => {}
             other => anyhow::bail!(
