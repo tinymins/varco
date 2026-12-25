@@ -46,6 +46,17 @@ impl<H: RelayStore> Relay<H> {
         }
     }
 
+    /// Bind a route-scoped store while sharing membership, TLS identity
+    /// and the handshake limit across all routes.
+    pub fn with_store(&self, store: Arc<H>) -> Self {
+        Self {
+            hub: self.hub.clone(),
+            store,
+            acceptor: self.acceptor.clone(),
+            pending: self.pending.clone(),
+        }
+    }
+
     /// Serve one untrusted byte stream. The caller supplies the actual
     /// peer address, even when the stream is wrapped by a host transport.
     pub async fn serve_stream<S>(&self, stream: S, peer: IpAddr)

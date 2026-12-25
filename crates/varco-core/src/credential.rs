@@ -7,7 +7,7 @@
 //! ```text
 //! [pin 32][secret 32][address][key-value pairs...][checksum 4]
 //! address:  [0][IPv4 4][port 2]  or  [host length][host][port 2]
-//! WSS:      [URL length][wss://host[:port]/varco/ws][0 0]
+//! WSS:      [URL length][wss://host[:port]/path][0 0]
 //! pair:     [key 1][value length][value]
 //! ```
 //!
@@ -108,10 +108,19 @@ fn split_authority(authority: &str) -> (&str, Option<&str>) {
     }
 }
 
-/// Only the relay's WSS endpoint is accepted. A path, userinfo or query mixed
-/// into the authority must never be interpreted differently by the TLS client.
-pub fn wss_authority(server: &str) -> Option<&str> {
-    let authority = server.strip_prefix("wss://")?.strip_suffix("/varco/ws")?;
+/// Keep the route literal across proxies: no empty or relative segments,
+/// escapes, query strings or fragments.
+fn wss_parts(server: &str) -> Option<(&str, &str)> {
+    let (authority, path) = server.strip_prefix("wss://")?.split_once('/')?;
+    for segment in path.split('/') {
+        if matches!(segment, "" | "." | "..")
+            || !segment.bytes().all(|b| {
+                b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~' | b'@' | b'+')
+            })
+        {
+            return None;
+        }
+    }
     let (host, port) = split_authority(authority);
     if let Some(port) = port {
         if !port.bytes().all(|c| c.is_ascii_digit()) || port.parse::<u16>().ok()? == 0 {
@@ -126,7 +135,11 @@ pub fn wss_authority(server: &str) -> Option<&str> {
         }
         rustls::pki_types::ServerName::try_from(host).ok()?;
     }
-    Some(authority)
+    Some((authority, path))
+}
+
+pub fn wss_authority(server: &str) -> Option<&str> {
+    wss_parts(server).map(|(authority, _)| authority)
 }
 
 pub fn server_host(server: &str) -> Option<&str> {
@@ -314,11 +327,11 @@ impl Credential {
         if port == Some(0) {
             return Err(ParseError::Server);
         }
-        let wss = self.server.contains("://");
-        let authority = if wss {
-            wss_authority(&self.server).ok_or(ParseError::Server)?
+        let (authority, path) = if self.server.contains("://") {
+            let (authority, path) = wss_parts(&self.server).ok_or(ParseError::Server)?;
+            (authority, Some(path))
         } else {
-            &self.server
+            (self.server.as_str(), None)
         };
         let (current_host, current_port) = split_authority(authority);
         let host = match host {
@@ -328,11 +341,11 @@ impl Credential {
         let port = port.map(|p| p.to_string());
         let address = match port.as_deref().or(current_port) {
             Some(port) => format!("{host}:{port}"),
-            None if wss => host,
+            None if path.is_some() => host,
             None => return Err(ParseError::Server),
         };
-        let server = if wss {
-            format!("wss://{address}/varco/ws")
+        let server = if let Some(path) = path {
+            format!("wss://{address}/{path}")
         } else {
             address
         };
