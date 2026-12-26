@@ -166,7 +166,7 @@ export function Workspaces() {
             empty="还没有工作区，先创建一个"
             rows={items.map((w) => [
               w.id,
-              <a className="quiet-link" href={href("w/" + w.id + "/members")}>
+              <a data-route className="quiet-link" href={href("w/" + w.id + "/members")}>
                 {w.name}
               </a>,
               <code>{w.cidr}</code>,

@@ -1,5 +1,5 @@
 import { createRoot } from "react-dom/client";
-import { useEffect, type ReactNode } from "react";
+import { useEffect, useReducer, type MouseEvent, type ReactNode } from "react";
 import {
   Activity,
   Ban,
@@ -92,16 +92,39 @@ function Downloads() {
 }
 type Tab = [string, string, LucideIcon, ReactNode];
 function Console({ me }: { me: Me }) {
+  // Lists replace the current query in place. Only navigation should remount the content.
+  const [navigation, refreshRoute] = useReducer((n: number) => n + 1, 0);
+  useEffect(() => {
+    window.addEventListener("popstate", refreshRoute);
+    return () => window.removeEventListener("popstate", refreshRoute);
+  }, []);
+  function navigate(target: string) {
+    if (target === location.href) return;
+    history.pushState(null, "", target);
+    refreshRoute();
+  }
+  function followLink(event: MouseEvent) {
+    if (event.defaultPrevented || event.button !== 0) return;
+    if (event.metaKey || event.ctrlKey || event.altKey || event.shiftKey) return;
+    if (!(event.target instanceof Element)) return;
+    const link = event.target.closest<HTMLAnchorElement>("a[data-route]");
+    if (!link || link.target || link.hasAttribute("download") || !link.href.startsWith(root.href)) return;
+    event.preventDefault();
+    navigate(link.href);
+  }
+
   const path = location.pathname.slice(root.pathname.length).replace(/\/+$/, "");
   const url =
     !path && location.hash.startsWith("#/") ? new URL(location.hash.slice(2), root) : new URL(location.href);
   const [scope, segment, sub] = url.pathname.slice(root.pathname.length).split("/");
+  const firstWorkspace = me.workspaces[0];
+  const home = firstWorkspace ? "w/" + firstWorkspace.id + "/members" : me.is_super ? "system/workspaces" : "";
   const ws =
     scope === "w"
       ? me.workspaces.find((w) => String(w.id) === segment)
       : scope === "system" && me.is_super
         ? undefined
-        : me.workspaces[0];
+        : firstWorkspace;
   const system = !ws && me.is_super;
   const base = ws ? "w/" + ws.id + "/" : "";
   const prefix = system ? "system/" : base;
@@ -155,19 +178,25 @@ function Console({ me }: { me: Me }) {
 
     document.title = [active?.[1], name, "Varco"].filter(Boolean).join(" · ");
     document.querySelector("nav [aria-current]")?.scrollIntoView({ block: "nearest", inline: "nearest" });
-  }, []);
+  }, [navigation]);
   function nav(items: Tab[]) {
     return items.map(([key, label, Icon]) => (
-      <a href={address(key)} key={key} data-tab={key} aria-current={active?.[0] === key ? "page" : undefined}>
+      <a
+        data-route
+        href={address(key)}
+        key={key}
+        data-tab={key}
+        aria-current={active?.[0] === key ? "page" : undefined}
+      >
         <Icon size={17} />
         {label}
       </a>
     ));
   }
   return (
-    <div className="shell">
+    <div className="shell" onClick={followLink}>
       <header className="topbar">
-        <a href={href()}>
+        <a data-route href={href(home)}>
           <Brand />
         </a>
         <Dropdown
@@ -179,7 +208,7 @@ function Console({ me }: { me: Me }) {
                       key: "system",
                       label: "系统管理",
                       icon: <Settings2 size={16} />,
-                      onClick: () => location.assign(href("system/workspaces")),
+                      onClick: () => navigate(href("system/workspaces")),
                     },
                     { type: "divider" as const },
                   ]
@@ -188,7 +217,7 @@ function Console({ me }: { me: Me }) {
                 key: String(w.id),
                 label: w.name + " · " + roles[w.standing],
                 icon: <Network size={15} />,
-                onClick: () => location.assign(href("w/" + w.id + "/members")),
+                onClick: () => navigate(href("w/" + w.id + "/members")),
               })),
             ],
           }}
@@ -205,7 +234,7 @@ function Console({ me }: { me: Me }) {
         </Dropdown>
         <div className="spacer" />
         <Appearance />
-        <a className="account-link" href={address("me")} title={me.username}>
+        <a data-route className="account-link" href={address("me")} title={me.username}>
           <CircleUserRound size={18} />
           <span>{me.username}</span>
         </a>
@@ -219,7 +248,7 @@ function Console({ me }: { me: Me }) {
           <hr />
           {nav(personal)}
         </nav>
-        <main id="content">
+        <main id="content" key={navigation}>
           {unauthorized ? (
             <AppleBanner tone="warning">此账号无权访问该区域。请切换账号或工作区。</AppleBanner>
           ) : (

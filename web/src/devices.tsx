@@ -63,7 +63,7 @@ function Confirmation({ request, path, returnTo }: { request: Request; path: str
       {status !== "pending" ? (
         <>
           <AppleBanner tone={status === "approved" ? "notice" : "warning"}>{result[status]}</AppleBanner>
-          <a className="quiet-link" href={href(returnTo)}>
+          <a data-route className="quiet-link" href={href(returnTo)}>
             查看授权设备 →
           </a>
         </>
