@@ -29,7 +29,7 @@ use tokio_tungstenite::tungstenite::{protocol::WebSocketConfig, Message};
 use tracing::{debug, info, warn};
 use varco_core::ws::{BinaryStream, Incoming, MAX_MESSAGE};
 
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+pub(super) const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const HEARTBEAT: Duration = Duration::from_secs(10);
 const READ_TIMEOUT: Duration = Duration::from_secs(30);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(15);
@@ -422,7 +422,7 @@ pub(super) async fn run_with_directory<F: DeviceFactory>(
     set_phase(&status, Phase::Stopped);
 }
 
-trait RelayIo: AsyncRead + AsyncWrite + Unpin + Send {}
+pub(super) trait RelayIo: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> RelayIo for T {}
 type ClientTls = tokio_rustls::client::TlsStream<Box<dyn RelayIo>>;
 
@@ -472,7 +472,7 @@ async fn connect_transport(server: &str) -> Result<Box<dyn RelayIo>, FailReason>
     Ok(Box::new(tcp))
 }
 
-async fn connect_tls(server: &str, pin: Pin) -> Result<ClientTls, FailReason> {
+pub(super) async fn connect_tls(server: &str, pin: Pin) -> Result<ClientTls, FailReason> {
     let unreachable = |detail: String| FailReason::ServerUnreachable(detail);
     let stream = tokio::time::timeout(CONNECT_TIMEOUT, connect_transport(server))
         .await
@@ -512,6 +512,18 @@ pub async fn redeem_session(
     pin: Pin,
     ticket: &TicketId,
 ) -> Result<(Credential, Option<ManagedKey>), FailReason> {
+    redeem_with_prompt(server, pin, ticket, |prompt| {
+        eprintln!("请前往 {} 授权设备，确认码 {}", prompt.url, prompt.code);
+    })
+    .await
+}
+
+pub(super) async fn redeem_with_prompt(
+    server: &str,
+    pin: Pin,
+    ticket: &TicketId,
+    prompt: impl FnOnce(super::authorization::Prompt),
+) -> Result<(Credential, Option<ManagedKey>), FailReason> {
     let mut stream = connect_tls(server, pin).await?;
     let req = RedeemTicket {
         version: VERSION,
@@ -525,6 +537,13 @@ pub async fn redeem_session(
         .await
         .map_err(|_| FailReason::Protocol("等待服务器响应超时".to_owned()))?
         .map_err(protocol)?;
+    drop(stream);
+    let reply = match reply {
+        Frame::DeviceRequired => {
+            super::authorization::authorize(server, pin, *ticket, prompt).await?
+        }
+        other => other,
+    };
     let (secret, public_key, managed) = match reply {
         Frame::TicketRedeemed(redeemed) => (redeemed.secret, redeemed.ssh_pubkey, None),
         Frame::ManagedKey(key) if key.valid() => {

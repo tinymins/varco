@@ -58,6 +58,20 @@ export component App inherits Window {
     in property <MemberRow> assist-member;
     in property <string> assist-error-title;
     in property <bool> assist-can-retry;
+    in property <string> auth-url;
+    in property <string> auth-project;
+    in property <string> auth-hostname;
+    in property <string> auth-device-id;
+    in property <string> auth-device-label;
+    in property <string> auth-code;
+    in property <string> auth-countdown;
+    callback authorize-device();
+    function copy-device-id() {
+        member-clipboard.text = root.auth-device-id;
+        member-clipboard.select-all();
+        member-clipboard.copy();
+        root.copied-member = root.auth-device-id;
+    }
 
     in property <string> status-text;
     in property <color> status-color: #1a7f37;
@@ -171,7 +185,37 @@ export component App inherits Window {
     }
 
     // ---- Quick Support ----
-    if root.assist-mode: VerticalLayout {
+    if root.auth-url != "": VerticalLayout {
+        padding: 16px; spacing: 8px; alignment: center;
+        Text {
+            text: root.busy ? "需要设备授权" : root.assist-error-title;
+            horizontal-alignment: center; font-size: 20px; font-weight: 600;
+        }
+        Row { label: "项目"; value: root.auth-project; }
+        Row { label: "电脑名称"; value: root.auth-hostname; }
+        HorizontalLayout {
+            Row { label: "设备 ID"; value: root.auth-device-label; }
+            Button {
+                text: root.copied-member == root.auth-device-id ? "已复制" : "复制";
+                clicked => { root.copy-device-id(); }
+            }
+        }
+        if root.busy: Text {
+            text: "确认码  " + root.auth-code + "   ·   " + root.auth-countdown;
+            horizontal-alignment: center; font-size: 16px;
+        }
+        if root.busy && root.error-text != "": Text {
+            text: root.error-text; color: #b42318; wrap: word-wrap;
+        }
+        Button {
+            primary: true;
+            text: root.busy ? "前往浏览器授权" : "重新申请授权";
+            clicked => { if root.busy { root.authorize-device(); } else { root.retry-assist(); } }
+        }
+        Button { text: "退出"; clicked => { root.finish-assist(); } }
+    }
+
+    if root.assist-mode && root.auth-url == "": VerticalLayout {
         padding: 28px;
         spacing: 12px;
         alignment: center;

@@ -1,4 +1,5 @@
 //! Client connection logic, shared by the GUI and CLI front ends.
+pub mod authorization;
 pub mod backend;
 pub mod device;
 pub mod engine;

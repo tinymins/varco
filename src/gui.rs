@@ -6,6 +6,7 @@ use std::rc::Rc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 use tokio::runtime::Handle;
+use varco::core::authorization::Prompt;
 use varco::core::backend::{self, ClientRun, Connection};
 use varco::core::engine::{Phase, Status};
 use varco::core::error::FailReason;
@@ -410,6 +411,14 @@ fn tick(
         Phase::Failed(reason) => {
             if assist {
                 show_assist_failure(app, reason);
+            } else if session.key_watch.is_some()
+                && matches!(
+                    reason,
+                    FailReason::Removed | FailReason::CredentialRejected | FailReason::CodeExpired
+                )
+            {
+                select_role(app, true);
+                set_assist_failure(app, "设备授权已失效", true);
             } else {
                 app.set_error_text(reason.to_string().into());
             }
@@ -1007,26 +1016,47 @@ impl SessionEnv {
     }
 }
 
+enum TicketEvent {
+    Waiting(Prompt),
+    Finished(Result<Access, FailReason>),
+}
+
+#[derive(Clone)]
+struct TicketEvents {
+    tx: std::sync::mpsc::Sender<(u64, TicketEvent)>,
+    task: Rc<RefCell<Option<tokio::task::AbortHandle>>>,
+}
+
+fn update_countdown(app: &App, expires: Instant) {
+    let remaining = expires.saturating_duration_since(Instant::now()).as_secs();
+    app.set_auth_countdown(format!("{:02}:{:02}", remaining / 60, remaining % 60).into());
+}
+
 fn begin_ticket_session(
     app: &App,
     runtime: &Handle,
     attempt_gen: &Rc<Cell<u64>>,
-    ticket_tx: &std::sync::mpsc::Sender<(u64, Result<Access, FailReason>)>,
+    events: &TicketEvents,
     ticket: ResolvedTicket,
 ) {
     let gen = attempt_gen.get().wrapping_add(1);
     attempt_gen.set(gen);
     select_role(app, true);
+    app.set_auth_url(SharedString::new());
     app.set_error_text(SharedString::new());
     app.set_busy(true);
 
     let weak = app.as_weak();
-    let tx = ticket_tx.clone();
-    runtime.spawn(async move {
-        let outcome = Access::redeem(&ticket).await;
-        let _ = tx.send((gen, outcome));
-        let _ = weak.upgrade_in_event_loop(|app| app.invoke_ticket_resolved());
+    let tx = events.tx.clone();
+    let task = runtime.spawn(async move {
+        let send = |event| {
+            let _ = tx.send((gen, event));
+            let _ = weak.upgrade_in_event_loop(|app| app.invoke_ticket_resolved());
+        };
+        let outcome = Access::redeem_with_prompt(&ticket, |p| send(TicketEvent::Waiting(p))).await;
+        send(TicketEvent::Finished(outcome));
     });
+    *events.task.borrow_mut() = Some(task.abort_handle());
 }
 
 /// Windows can discard what a window showed, for example around a locked session,
@@ -1116,7 +1146,21 @@ pub fn run(runtime: Handle, launch: &Launch) -> Result<(), slint::PlatformError>
     let client_run: Rc<RefCell<ClientRun>> = Rc::default();
     let last_retry: Rc<RefCell<Option<PendingRetry>>> = Rc::default();
     let attempt_gen: Rc<Cell<u64>> = Rc::new(Cell::new(0));
-    let (ticket_tx, ticket_rx) = std::sync::mpsc::channel::<(u64, Result<Access, FailReason>)>();
+    let (tx, ticket_rx) = std::sync::mpsc::channel();
+    let ticket_tx = TicketEvents {
+        tx,
+        task: Rc::default(),
+    };
+    let countdown = Timer::default();
+    let weak = app.as_weak();
+    app.on_authorize_device(move || {
+        if let Some(app) = weak.upgrade() {
+            let url = app.get_auth_url();
+            if app.get_busy() && !url.is_empty() && webbrowser::open(url.as_str()).is_err() {
+                app.set_error_text("无法打开浏览器，请检查默认浏览器设置".into());
+            }
+        }
+    });
     let ticked_for_key = Rc::new(Cell::new(false));
     let session_env = SessionEnv {
         runtime: runtime.clone(),
@@ -1146,13 +1190,49 @@ pub fn run(runtime: Handle, launch: &Launch) -> Result<(), slint::PlatformError>
             if resolved_gen.get() != gen {
                 continue;
             }
+            let result = match outcome {
+                TicketEvent::Waiting(prompt) => {
+                    app.set_auth_project(prompt.project.into());
+                    app.set_auth_hostname(prompt.hostname.into());
+                    let id = &prompt.device_id;
+                    app.set_auth_device_label(
+                        format!("{}-{}-{}", &id[..4], &id[4..8], &id[8..12])
+                            .to_ascii_uppercase()
+                            .into(),
+                    );
+                    app.set_auth_device_id(prompt.device_id.into());
+                    app.set_auth_code(prompt.code.into());
+                    app.set_auth_url(prompt.url.into());
+                    let expires = prompt.expires;
+                    update_countdown(&app, expires);
+                    let weak = app.as_weak();
+                    countdown.start(TimerMode::Repeated, Duration::from_secs(1), move || {
+                        if let Some(app) = weak.upgrade() {
+                            update_countdown(&app, expires);
+                        }
+                    });
+                    continue;
+                }
+                TicketEvent::Finished(result) => result,
+            };
+            countdown.stop();
             let quit_if_duplicate = resolved_startup.replace(false);
-            match outcome {
+            match result {
                 Ok(access) => {
+                    app.set_auth_url(SharedString::new());
                     resolved_env.begin_credential(&app, access, false, quit_if_duplicate);
                 }
                 Err(reason) => {
-                    show_assist_failure(&app, &reason);
+                    if app.get_auth_url().is_empty() {
+                        show_assist_failure(&app, &reason);
+                    } else {
+                        let title = match reason {
+                            FailReason::CodeExpired => "授权请求已过期",
+                            FailReason::Removed => "授权请求已拒绝",
+                            _ => "设备授权失败",
+                        };
+                        set_assist_failure(&app, title, true);
+                    }
                     app.set_busy(false);
                     app.set_joined(false);
                 }
@@ -1249,11 +1329,16 @@ pub fn run(runtime: Handle, launch: &Launch) -> Result<(), slint::PlatformError>
     let cancel_service = ssh_service.clone();
     let cancel_runtime = runtime.clone();
     let cancel_gen = attempt_gen.clone();
+    let cancel_task = ticket_tx.task.clone();
     app.on_cancel_assist(move || {
         let Some(app) = weak.upgrade() else {
             return;
         };
         cancel_gen.set(cancel_gen.get().wrapping_add(1));
+        if let Some(task) = cancel_task.borrow_mut().take() {
+            task.abort();
+        }
+        app.set_auth_url(SharedString::new());
         turn_ssh_off(&app, &cancel_runtime, &mut cancel_service.borrow_mut());
         if let Some(active) = cancel_session.borrow_mut().take() {
             let _ = active.connection.stop.send(true);
@@ -1448,8 +1533,10 @@ pub fn run(runtime: Handle, launch: &Launch) -> Result<(), slint::PlatformError>
     });
     let weak = app.as_weak();
     app.window().on_close_requested(move || {
-        if cfg!(target_os = "linux") {
-            if let Some(app) = weak.upgrade().filter(|app| app.get_assist_mode()) {
+        if let Some(app) = weak.upgrade() {
+            if !app.get_auth_url().is_empty()
+                || (cfg!(target_os = "linux") && app.get_assist_mode())
+            {
                 app.invoke_finish_assist();
             }
         }

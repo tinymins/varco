@@ -29,13 +29,30 @@ impl Access {
     pub async fn redeem(ticket: &ResolvedTicket) -> Result<Self, FailReason> {
         let (credential, key) =
             engine::redeem_session(&ticket.server, ticket.pin, &ticket.ticket).await?;
-        Ok(Self {
+        Ok(Self::from_ticket(ticket, credential, key))
+    }
+
+    pub async fn redeem_with_prompt(
+        ticket: &ResolvedTicket,
+        prompt: impl FnOnce(super::authorization::Prompt),
+    ) -> Result<Self, FailReason> {
+        let (credential, key) =
+            engine::redeem_with_prompt(&ticket.server, ticket.pin, &ticket.ticket, prompt).await?;
+        Ok(Self::from_ticket(ticket, credential, key))
+    }
+
+    fn from_ticket(
+        ticket: &ResolvedTicket,
+        credential: Credential,
+        key: Option<ManagedKey>,
+    ) -> Self {
+        Self {
             credential,
             managed: key.map(|key| ManagedTicket {
                 id: ticket.ticket,
                 key,
             }),
-        })
+        }
     }
 
     /// A controller must join the network, never start a listener from a
