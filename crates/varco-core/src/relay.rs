@@ -1,5 +1,5 @@
 //! Inner TLS and relay sessions shared by all transport listeners.
-use crate::credential::{decode_secret, encode_secret};
+use crate::credential::{decode_secret, encode_secret, Secret};
 use crate::device;
 use crate::embed::TicketId;
 use crate::hub::{Details, Forward, Hub, Network, Session, Traffic};
@@ -8,8 +8,8 @@ use crate::proto::{
     TicketRedeemed, Welcome, MAX_CLIENT_FRAME, MTU, VERSION,
 };
 use crate::store::{
-    unix_now, Admission, Client, NewConnection, Refusal, RelayStore, TicketGrant, TicketRole,
-    TicketUse, UseDetails,
+    unix_now, Admission, Client, DeviceOutcome, NewConnection, Refusal, RelayRole, RelayStore,
+    TicketGrant, TicketRole, TicketUse, UseDetails,
 };
 use anyhow::Result;
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD as B64, Engine};
@@ -133,7 +133,30 @@ impl<H: RelayStore> Relay<H> {
                 }
                 return Ok(None);
             }
-            _ => anyhow::bail!("expected Hello or RedeemTicket"),
+            Frame::DeviceRequest(request) => {
+                let nonce = rand::random();
+                write_frame(&mut writer, &Frame::DeviceChallenge(nonce)).await?;
+                let Frame::DeviceProof(proof) = read_frame(&mut reader, MAX_CLIENT_FRAME).await?
+                else {
+                    anyhow::bail!("expected device proof");
+                };
+                let result = if request.verified(&nonce, &proof)? {
+                    self.store.authenticate_device(&request, peer).await
+                } else {
+                    Err(RejectReason::InvalidCredential.into())
+                };
+                match result {
+                    Ok(DeviceOutcome::Pending(pending)) => {
+                        write_frame(&mut writer, &Frame::DevicePending(pending)).await?
+                    }
+                    Ok(DeviceOutcome::Granted(grant)) => {
+                        write_frame(&mut writer, &ticket_frame(grant)).await?
+                    }
+                    Err(refusal) => refuse(&mut writer, peer, refusal).await?,
+                }
+                return Ok(None);
+            }
+            _ => anyhow::bail!("expected Hello, RedeemTicket or DeviceRequest"),
         };
         let client = Client {
             client_id: &hello.client_id,
@@ -177,21 +200,32 @@ impl<H: RelayStore> Relay<H> {
         }
         let secret = decode_secret(&hello.secret).ok_or(RejectReason::InvalidCredential)?;
         let authorized = self.store.authorize(&secret, client).await?;
-        let session = self.hub.join_with_details(
+        let role = self.store.role(&authorized.code_id);
+        // Client-chosen IDs cannot replace a session of the other role.
+        let lease_id = match role {
+            RelayRole::Controller => format!("controller:{}", hello.client_id),
+            RelayRole::Assistant => format!("assistant:{}", hello.client_id),
+            RelayRole::Peer => hello.client_id.clone(),
+        };
+        let session = self.hub.join_inner(
             authorized.workspace,
-            &hello.client_id,
+            &lease_id,
             &hello.hostname,
             hello.prev_ip,
-            Details {
-                peer: Some(client.peer.to_canonical()),
-                device: client.device.map(str::to_owned),
-                code: Some(authorized.code_id.clone()),
-                since: unix_now(),
-            },
+            Some((
+                Details {
+                    peer: Some(client.peer.to_canonical()),
+                    device: client.device.map(str::to_owned),
+                    code: Some(authorized.code_id.clone()),
+                    since: unix_now(),
+                },
+                role,
+            )),
             Instant::now(),
         )?;
         let membership = Membership {
             hub: &self.hub,
+            secret,
             session,
         };
         // A revocation between authorization and joining found nobody to kick.
@@ -256,13 +290,17 @@ impl<H: RelayStore> Relay<H> {
             device: device.as_deref(),
             code_id: Some(&code_id),
         };
-        // History is not worth refusing a working connection over.
-        let record = self
-            .store
-            .connected(connection)
-            .await
-            .inspect_err(|detail| warn!(%detail, "connection not recorded"))
-            .ok();
+        // Controller sessions must have a record for revocation and audit.
+        let record = match self.store.connected(connection).await {
+            Ok(id) => Some(id),
+            Err(detail) => {
+                warn!(%detail, "connection not recorded");
+                if session.role == RelayRole::Controller {
+                    return;
+                }
+                None
+            }
+        };
         let (reply_tx, reply_rx) = mpsc::channel(8);
         let (subscribe, subscription) = oneshot::channel();
         let packets = std::mem::replace(&mut session.rx, mpsc::channel(1).1);
@@ -271,23 +309,39 @@ impl<H: RelayStore> Relay<H> {
         tasks.spawn(read_loop(
             session.network.clone(),
             traffic.clone(),
-            session.ip,
-            session.session_id,
+            (session.ip, session.session_id, session.role),
             reader,
             (reply_tx.clone(), subscribe),
             first,
         ));
+        // An assistant needs its own published hostname for the local UI,
+        // but must never receive the workspace's device list.
+        let members = if session.role == RelayRole::Assistant {
+            tokio::sync::watch::channel(Arc::new(vec![crate::proto::Member {
+                hostname: session.hostname.clone(),
+                ip: session.ip,
+            }]))
+            .1
+        } else {
+            session.members.clone()
+        };
         tasks.spawn(write_loop(
             writer,
             packets,
-            session.members.clone(),
+            members,
             reply_rx,
             session.network.clone(),
             traffic.clone(),
         ));
+        let client = Client {
+            client_id: &client_id,
+            device: device.as_deref(),
+            peer,
+        };
         tokio::select! {
             _ = tasks.join_next() => {}
-            _ = self.push_keys(session, &code_id, subscription, reply_tx) => {}
+            _ = self.check_access(session, &code_id, client), if session.role == RelayRole::Controller => {}
+            _ = self.push_keys(session, &code_id, membership.secret, subscription, reply_tx) => {}
             _ = kick.notified() => debug!(ip = %session.ip, "disconnected by a newer connection or the console"),
         }
         tasks.abort_all();
@@ -304,6 +358,24 @@ impl<H: RelayStore> Relay<H> {
         }
     }
 
+    async fn check_access(&self, session: &Session, code_id: &str, client: Client<'_>) {
+        loop {
+            tokio::select! {
+                _ = session.recheck.notified() => {}
+                _ = tokio::time::sleep(Duration::from_secs(5)) => {}
+            }
+            let check = self
+                .store
+                .still_allowed(session.network.id(), code_id, client);
+            if !matches!(
+                tokio::time::timeout(HANDSHAKE_TIMEOUT, check).await,
+                Ok(Ok(true))
+            ) {
+                return;
+            }
+        }
+    }
+
     /// The session already paid for its Code use. Re-read on subscribe
     /// (including reconnects) and on each rotation. Notify retains a permit
     /// when a rotation races the read.
@@ -311,6 +383,7 @@ impl<H: RelayStore> Relay<H> {
         &self,
         session: &Session,
         code_id: &str,
+        secret: Secret,
         subscription: oneshot::Receiver<TicketId>,
         replies: mpsc::Sender<Frame>,
     ) {
@@ -318,7 +391,11 @@ impl<H: RelayStore> Relay<H> {
             return;
         };
         loop {
-            let Ok(grant) = self.store.resolve_ticket(&ticket, TicketUse::Refresh).await else {
+            let Ok(mut grant) = self
+                .store
+                .resolve_ticket(&ticket, TicketUse::Refresh(code_id.to_owned()))
+                .await
+            else {
                 return;
             };
             if grant.workspace != session.network.id()
@@ -326,6 +403,14 @@ impl<H: RelayStore> Relay<H> {
                 || matches!(grant.role, TicketRole::Static { .. })
             {
                 return;
+            }
+            match (&grant.role, session.role) {
+                (TicketRole::Controller { .. }, RelayRole::Controller) => {
+                    // The host stores only a digest of the per-session secret.
+                    grant.secret = secret;
+                }
+                (TicketRole::Assistant { .. }, RelayRole::Assistant) | (_, RelayRole::Peer) => {}
+                _ => return,
             }
             if replies.send(ticket_frame(grant)).await.is_err() {
                 return;
@@ -339,6 +424,7 @@ impl<H: RelayStore> Relay<H> {
 /// releases the lease even if the session tasks have not started yet.
 struct Membership<'a> {
     hub: &'a Hub,
+    secret: Secret,
     session: Session,
 }
 
@@ -365,6 +451,7 @@ async fn refuse(
     refusal: Refusal,
 ) -> Result<()> {
     match refusal {
+        Refusal::DeviceRequired => write_frame(writer, &Frame::DeviceRequired).await?,
         Refusal::Reject(reason) => {
             write_frame(writer, &Frame::Reject(reason)).await?;
             info!(%peer, "connection rejected");
@@ -406,8 +493,7 @@ fn ticket_frame(grant: TicketGrant) -> Frame {
 async fn read_loop<R: AsyncRead + Unpin>(
     network: Arc<Network>,
     traffic: Arc<Traffic>,
-    ip: std::net::Ipv4Addr,
-    session_id: u64,
+    (ip, session_id, role): (std::net::Ipv4Addr, u64, RelayRole),
     mut reader: R,
     (replies, subscribe): (mpsc::Sender<Frame>, oneshot::Sender<TicketId>),
     mut first: Option<Frame>,
@@ -435,7 +521,7 @@ async fn read_loop<R: AsyncRead + Unpin>(
             Frame::Packet(packet) => {
                 traffic.add_rx(packet.len());
                 network.traffic().add_rx(packet.len());
-                match network.forward(ip, packet) {
+                match network.forward_from(ip, Some(session_id), packet) {
                     Forward::Sent | Forward::NoRoute | Forward::QueueFull | Forward::NotIpv4 => {}
                     Forward::SpoofedSource => debug!(%ip, "dropped packet with forged source"),
                 }
@@ -451,7 +537,7 @@ async fn read_loop<R: AsyncRead + Unpin>(
                 };
                 let _ = tx.send(ticket);
             }
-            Frame::SshQuery(query) => {
+            Frame::SshQuery(query) if role != RelayRole::Assistant => {
                 let info = network.member_ssh(query.ip);
                 let _ = replies.try_send(Frame::SshReply(SshReply { query, info }));
             }

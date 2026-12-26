@@ -104,7 +104,7 @@ impl RelayStore for Store {
                     Err(AdmitError::Db(detail)) => return Err(Refusal::internal(detail)),
                 }
             }
-            TicketUse::Refresh => self
+            TicketUse::Refresh(_) => self
                 .find_assist_ticket(ticket)
                 .map_err(Refusal::internal)?
                 .ok_or(RejectReason::InvalidCredential)?,

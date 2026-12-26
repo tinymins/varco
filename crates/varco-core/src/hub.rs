@@ -1,7 +1,7 @@
 //! Membership, address allocation and the forwarding rule. Holds no socket I/O, so
 //! the security-relevant logic can be tested directly.
 use crate::proto::{ipv4_endpoints, Member, MemberSsh, RejectReason};
-use crate::store::{client_key, Workspace, WorkspaceId};
+use crate::store::{client_key, RelayRole, Workspace, WorkspaceId};
 use bytes::Bytes;
 use ipnet::Ipv4Net;
 use std::collections::HashMap;
@@ -39,6 +39,8 @@ impl Traffic {
 }
 
 struct Live {
+    role: RelayRole,
+    recheck: Arc<Notify>,
     session_id: u64,
     ssh: Option<MemberSsh>,
     tx: mpsc::Sender<Bytes>,
@@ -119,6 +121,8 @@ pub struct Session {
     pub rx: mpsc::Receiver<Bytes>,
     pub kick: Arc<Notify>,
     pub(super) key_changed: Arc<Notify>,
+    pub(super) recheck: Arc<Notify>,
+    pub(super) role: RelayRole,
     pub members: watch::Receiver<Arc<Vec<Member>>>,
     pub traffic: Arc<Traffic>,
 }
@@ -198,6 +202,15 @@ impl Network {
     /// The whole isolation guarantee: a packet can only ever be delivered to
     /// another online member of the sender's own network.
     pub fn forward(&self, sender_ip: Ipv4Addr, packet: Bytes) -> Forward {
+        self.forward_from(sender_ip, None, packet)
+    }
+
+    pub(super) fn forward_from(
+        &self,
+        sender_ip: Ipv4Addr,
+        session_id: Option<u64>,
+        packet: Bytes,
+    ) -> Forward {
         let Some((src, dst)) = ipv4_endpoints(&packet) else {
             return Forward::NotIpv4;
         };
@@ -208,19 +221,28 @@ impl Network {
             return Forward::NoRoute;
         }
         let state = self.state.lock().expect("hub lock poisoned");
-        let target = state
-            .by_ip
-            .get(&dst)
-            .and_then(|id| state.leases.get(id))
-            .and_then(|lease| lease.live.as_ref());
-        match target {
-            None => Forward::NoRoute,
-            // Never wait: dropping is what inner TCP treats as a congestion signal,
-            // and a stuck receiver must not hold up the sender or the lock.
-            Some(live) => match live.tx.try_send(packet) {
-                Ok(()) => Forward::Sent,
-                Err(_) => Forward::QueueFull,
-            },
+        let online = |ip| {
+            let id = state.by_ip.get(&ip)?;
+            state.leases.get(id)?.live.as_ref()
+        };
+        let (Some(sender), Some(target)) = (online(src), online(dst)) else {
+            return Forward::NoRoute;
+        };
+        // A replaced connection must not inherit the new occupant's role.
+        if session_id.is_some_and(|id| id != sender.session_id)
+            || !matches!(
+                (sender.role, target.role),
+                (RelayRole::Peer, RelayRole::Peer)
+                    | (RelayRole::Controller, RelayRole::Assistant)
+                    | (RelayRole::Assistant, RelayRole::Controller)
+            )
+        {
+            return Forward::NoRoute;
+        }
+        // Never wait: dropping is what inner TCP treats as a congestion signal.
+        match target.tx.try_send(packet) {
+            Ok(()) => Forward::Sent,
+            Err(_) => Forward::QueueFull,
         }
     }
 
@@ -362,21 +384,32 @@ impl Hub {
         details: Details,
         now: Instant,
     ) -> Result<Session, RejectReason> {
-        self.join_inner(network, client_id, hostname, prev_ip, Some(details), now)
+        self.join_inner(
+            network,
+            client_id,
+            hostname,
+            prev_ip,
+            Some((details, RelayRole::Peer)),
+            now,
+        )
     }
 
-    fn join_inner(
+    pub(super) fn join_inner(
         &self,
         network: WorkspaceId,
         client_id: &str,
         hostname: &str,
         prev_ip: Option<Ipv4Addr>,
-        details: Option<Details>,
+        admission: Option<(Details, RelayRole)>,
         now: Instant,
     ) -> Result<Session, RejectReason> {
         let net = self
             .network(network)
             .ok_or(RejectReason::InvalidCredential)?;
+        let (details, role) = match admission {
+            Some((details, role)) => (Some(details), role),
+            None => (None, RelayRole::Peer),
+        };
         let hostname = sanitize_hostname(hostname);
         let (tx, rx) = mpsc::channel(SESSION_QUEUE);
         let kick = Arc::new(Notify::new());
@@ -393,7 +426,10 @@ impl Hub {
         };
         state.next_session += 1;
         let session_id = state.next_session;
+        let recheck = Arc::new(Notify::new());
         let live = Live {
+            role,
+            recheck: recheck.clone(),
             session_id,
             ssh: None,
             tx,
@@ -440,6 +476,8 @@ impl Hub {
             rx,
             kick,
             key_changed,
+            recheck,
+            role,
             traffic,
         })
     }
@@ -494,13 +532,37 @@ impl Hub {
     }
 
     pub fn notify_key_change(&self, workspace: WorkspaceId, code: &str) {
+        self.notify_keys(workspace, Some(code));
+    }
+
+    pub fn notify_workspace_key_change(&self, workspace: WorkspaceId) {
+        self.notify_keys(workspace, None);
+    }
+
+    fn notify_keys(&self, workspace: WorkspaceId, code: Option<&str>) {
         if let Some(network) = self.network(workspace) {
             let state = network.state.lock().expect("hub lock poisoned");
             for lease in state.leases.values() {
-                if lease.details.code.as_deref() == Some(code) {
+                if code.is_none() || lease.details.code.as_deref() == code {
                     if let Some(live) = &lease.live {
                         live.key_changed.notify_one();
                     }
+                }
+            }
+        }
+    }
+
+    /// Wake the live access checks immediately after a host policy change.
+    pub fn recheck_controllers(&self) {
+        for network in self.all_networks() {
+            let state = network.state.lock().expect("hub lock poisoned");
+            for live in state
+                .leases
+                .values()
+                .filter_map(|lease| lease.live.as_ref())
+            {
+                if live.role == RelayRole::Controller {
+                    live.recheck.notify_one();
                 }
             }
         }
@@ -588,7 +650,12 @@ fn publish_members(net: &Network, state: &State) {
     let mut members: Vec<Member> = state
         .leases
         .values()
-        .filter(|lease| lease.live.is_some())
+        .filter(|lease| {
+            lease
+                .live
+                .as_ref()
+                .is_some_and(|live| live.role != RelayRole::Controller)
+        })
         .map(|lease| Member {
             hostname: lease.hostname.clone(),
             ip: lease.ip,

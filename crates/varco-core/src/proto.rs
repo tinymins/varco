@@ -1,4 +1,5 @@
 //! Framing inside the TLS stream: u32 length, u8 type, payload.
+use crate::device::{DevicePending, DeviceRequest};
 use bytes::{BufMut, Bytes, BytesMut};
 use serde::{Deserialize, Serialize};
 use std::fmt;
@@ -26,6 +27,11 @@ const T_SSH_UPDATE: u8 = 10;
 const T_SSH_QUERY: u8 = 11;
 const T_SSH_REPLY: u8 = 12;
 const T_MANAGED_KEY: u8 = 13;
+const T_DEVICE_REQUIRED: u8 = 14;
+const T_DEVICE_REQUEST: u8 = 15;
+const T_DEVICE_CHALLENGE: u8 = 16;
+const T_DEVICE_PROOF: u8 = 17;
+const T_DEVICE_PENDING: u8 = 18;
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Hello {
@@ -120,6 +126,11 @@ pub enum Frame {
     RedeemTicket(RedeemTicket),
     TicketRedeemed(TicketRedeemed),
     ManagedKey(ManagedKey),
+    DeviceRequired,
+    DeviceRequest(DeviceRequest),
+    DeviceChallenge([u8; 32]),
+    DeviceProof(Vec<u8>),
+    DevicePending(DevicePending),
 }
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -201,6 +212,11 @@ impl Frame {
             Frame::RedeemTicket(v) => (T_REDEEM_TICKET, Some(serde_json::to_vec(v)?)),
             Frame::TicketRedeemed(v) => (T_TICKET_REDEEMED, Some(serde_json::to_vec(v)?)),
             Frame::ManagedKey(v) => (T_MANAGED_KEY, Some(serde_json::to_vec(v)?)),
+            Frame::DeviceRequired => (T_DEVICE_REQUIRED, Some(Vec::new())),
+            Frame::DeviceRequest(v) => (T_DEVICE_REQUEST, Some(serde_json::to_vec(v)?)),
+            Frame::DeviceChallenge(v) => (T_DEVICE_CHALLENGE, Some(v.to_vec())),
+            Frame::DeviceProof(v) => (T_DEVICE_PROOF, Some(v.clone())),
+            Frame::DevicePending(v) => (T_DEVICE_PENDING, Some(serde_json::to_vec(v)?)),
             Frame::Packet(_) => (T_PACKET, None),
             Frame::Ping(_) => (T_PING, None),
             Frame::Pong(_) => (T_PONG, None),
@@ -250,6 +266,15 @@ impl Frame {
             T_REDEEM_TICKET => Frame::RedeemTicket(serde_json::from_slice(&body)?),
             T_TICKET_REDEEMED => Frame::TicketRedeemed(serde_json::from_slice(&body)?),
             T_MANAGED_KEY => Frame::ManagedKey(serde_json::from_slice(&body)?),
+            T_DEVICE_REQUIRED if body.is_empty() => Frame::DeviceRequired,
+            T_DEVICE_REQUEST => Frame::DeviceRequest(serde_json::from_slice(&body)?),
+            T_DEVICE_CHALLENGE => Frame::DeviceChallenge(
+                body.as_ref()
+                    .try_into()
+                    .map_err(|_| invalid("bad device challenge"))?,
+            ),
+            T_DEVICE_PROOF if body.len() == 64 => Frame::DeviceProof(body.to_vec()),
+            T_DEVICE_PENDING => Frame::DevicePending(serde_json::from_slice(&body)?),
             other => return Err(invalid(format!("unknown frame type {other}"))),
         })
     }

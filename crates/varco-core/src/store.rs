@@ -1,5 +1,6 @@
 //! Persistence and admission boundary for a relay host.
 use crate::credential::Secret;
+use crate::device::{DevicePending, DeviceRequest};
 use crate::embed::TicketId;
 use crate::proto::RejectReason;
 use anyhow::Result;
@@ -71,6 +72,7 @@ pub struct Admission<R> {
 /// mistaken for revoked credentials.
 #[derive(Debug)]
 pub enum Refusal {
+    DeviceRequired,
     Reject(RejectReason),
     Internal(anyhow::Error),
 }
@@ -91,7 +93,21 @@ impl From<RejectReason> for Refusal {
 /// to a session that has already passed admission and confirmed its use.
 pub enum TicketUse {
     Redeem(IpAddr),
-    Refresh,
+    Refresh(String),
+}
+
+pub enum DeviceOutcome {
+    Pending(DevicePending),
+    Granted(TicketGrant),
+}
+
+/// The host derives this role from the admitted server-side Code, never
+/// from the hostname, claimed device ID or a later subscription request.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum RelayRole {
+    Peer,
+    Controller,
+    Assistant,
 }
 
 pub struct TicketGrant {
@@ -143,6 +159,18 @@ pub trait RelayStore: Send + Sync + 'static {
         ticket: &TicketId,
         usage: TicketUse,
     ) -> impl Future<Output = Result<TicketGrant, Refusal>> + Send;
+
+    fn authenticate_device(
+        &self,
+        _request: &DeviceRequest,
+        _peer: IpAddr,
+    ) -> impl Future<Output = Result<DeviceOutcome, Refusal>> + Send {
+        std::future::ready(Err(RejectReason::InvalidCredential.into()))
+    }
+
+    fn role(&self, _code_id: &str) -> RelayRole {
+        RelayRole::Peer
+    }
 
     fn connected(
         &self,
