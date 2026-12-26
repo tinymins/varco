@@ -89,6 +89,7 @@ pub enum Phase {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DirectPath {
     Probing,
+    Relayed(String),
     Connected { lan: bool, ipv6: bool, rtt_ms: u64 },
 }
 
@@ -771,7 +772,11 @@ async fn read_loop<R: AsyncRead + Unpin, D: Device>(
                     changed
                 });
             }
-            Frame::Members(members) => status.send_modify(|s| s.members = members),
+            Frame::Members(members) => {
+                if control.send(Control::Members(members)).await.is_err() {
+                    return SessionEnd::Network("control channel closed".into());
+                }
+            }
             Frame::ManagedKey(update) if update.valid() => {
                 key.send_replace(Some(update));
             }

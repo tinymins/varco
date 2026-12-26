@@ -4,7 +4,7 @@ mod discovery;
 mod punch;
 
 use super::engine::{Counters, Device, DirectPath, NetInfo, Status};
-use crate::proto::{ipv4_endpoints, Direct, DirectStats};
+use crate::proto::{ipv4_endpoints, Direct, DirectStats, Member};
 use bytes::Bytes;
 use quinn::Connection;
 use std::collections::HashMap;
@@ -21,6 +21,7 @@ const RETRY: Duration = Duration::from_secs(10);
 
 pub(super) enum Control {
     Signal(Direct),
+    Members(Vec<Member>),
     Pong(Instant),
 }
 
@@ -66,6 +67,7 @@ type End = (Ipv4Addr, u64, &'static str);
 struct Table {
     pairs: HashMap<Ipv4Addr, Pair>,
     retry: HashMap<Ipv4Addr, Instant>,
+    failures: HashMap<Ipv4Addr, &'static str>,
     tasks: JoinSet<End>,
     received: Arc<AtomicU64>,
     stats: DirectStats,
@@ -74,15 +76,18 @@ struct Table {
 }
 
 impl Table {
-    fn remove(&mut self, peer: Ipv4Addr, id: u64, reason: Option<&str>) {
+    fn remove(&mut self, peer: Ipv4Addr, id: u64, reason: Option<&'static str>) {
         if self.pairs.get(&peer).is_none_or(|pair| pair.id != id) {
             return;
         }
         let pair = self.pairs.remove(&peer).expect("active pair");
+        let detail = reason.unwrap_or("打洞期间对端或中继关闭配对");
         if pair.connection.is_none() {
             self.stats.failed = self.stats.failed.saturating_add(1);
-            self.stats.last_failure =
-                Some(reason.unwrap_or("打洞期间对端或中继关闭配对").to_owned());
+            self.stats.last_failure = Some(detail.to_owned());
+            self.failures.insert(peer, detail);
+        } else {
+            self.failures.insert(peer, "直连中断");
         }
         if reason.is_some() {
             self.pending_close.insert(peer, id);
@@ -112,6 +117,11 @@ impl Table {
                 };
                 (peer, path)
             })
+            .chain(
+                self.failures
+                    .iter()
+                    .map(|(&peer, &detail)| (peer, DirectPath::Relayed(detail.to_owned()))),
+            )
             .collect();
         status.send_if_modified(|s| {
             if s.direct == paths {
@@ -159,6 +169,14 @@ impl<D: Device> Paths<D> {
                             None => return Ok(()),
                             Some(Control::Pong(sent)) => { last_pong = last_pong.max(sent); continue; }
                             Some(Control::Signal(signal)) => self.signal(&mut table, signal, &ready),
+                            Some(Control::Members(members)) => {
+                                // Offers can precede the first sorted snapshot. Prune stale
+                                // labels on membership changes, never gate the paths on it.
+                                table.failures.retain(|peer, _| {
+                                    members.binary_search_by_key(peer, |m| m.ip).is_ok()
+                                });
+                                self.status.send_modify(|s| s.members = members);
+                            }
                         },
                         Some(path) = established.recv() => {
                             if let Some(pair) = table.pairs.get_mut(&path.peer).filter(|p| p.id == path.id) {
@@ -174,6 +192,7 @@ impl<D: Device> Paths<D> {
                         _ = tick.tick() => {
                             if last_pong.elapsed() >= CONTROL_LEASE {
                                 for (peer, pair) in table.pairs.drain() {
+                                    table.failures.insert(peer, "控制心跳超时");
                                     table.pending_close.insert(peer, pair.id);
                                 }
                             }
@@ -233,6 +252,7 @@ impl<D: Device> Paths<D> {
                 initiator,
                 key,
             } => {
+                table.failures.remove(&peer);
                 let (send, recv) = oneshot::channel();
                 let public_stun = self.public_stun;
                 let net = self.net.clone();

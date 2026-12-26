@@ -287,6 +287,14 @@ fn member_row(member: &Member, local_ip: Ipv4Addr, status: &Status) -> MemberRow
     } else {
         match status.direct.get(&member.ip) {
             Some(DirectPath::Probing) => "中继 · 打洞中".into(),
+            Some(DirectPath::Relayed(reason)) => {
+                let detail = match reason.as_str() {
+                    "端口映射随目标变化，打洞超时" => "端口映射变化",
+                    "打洞期间对端或中继关闭配对" => "配对已关闭",
+                    other => other,
+                };
+                format!("中继 · {detail}")
+            }
             Some(DirectPath::Connected { lan, ipv6, rtt_ms }) => {
                 let kind = if *lan {
                     "局域网"

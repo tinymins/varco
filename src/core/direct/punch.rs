@@ -138,13 +138,14 @@ async fn probe(
         let (n, addr, buf) = tokio::select! {
             _ = interval.tick() => {
                 for &to in targets.iter() {
-                    // Give a local path one round's head start, then global IPv6.
-                    let first_round = match to.ip() {
-                        IpAddr::V4(ip) if ip.is_private() => 0,
-                        IpAddr::V6(_) => 1,
-                        _ => 2,
+                    // Try routed LANs first. Space a few retries over 1.6 s
+                    // in case the other side receives its candidates late.
+                    let send = match to.ip() {
+                        IpAddr::V4(ip) if ip.is_private() => matches!(round, 0 | 1 | 3 | 8 | 16 | 32),
+                        IpAddr::V6(_) => round >= 1,
+                        _ => round >= 2,
                     };
-                    if round >= first_round {
+                    if send {
                         if let Some(socket) = if to.is_ipv4() {v4} else {v6} {
                             let _ = socket.send_to(&check,to).await;
                         }
@@ -169,6 +170,11 @@ async fn probe(
         match buf[1] {
             CHECK => {
                 let _ = socket.send_to(&ack, addr).await;
+                // Only the initiator can nominate. A late authenticated check
+                // must still prompt a round trip after our LAN retries stop.
+                if initiator && matches!(addr.ip(), IpAddr::V4(ip) if ip.is_private()) {
+                    let _ = socket.send_to(&check, addr).await;
+                }
                 if !targets.contains(&addr) && targets.len() < 16 {
                     targets.push(addr);
                 }

@@ -61,6 +61,15 @@ async fn resolve() -> Vec<SocketAddr> {
     servers
 }
 
+fn interfaces() -> Vec<netdev::Interface> {
+    let mut interfaces = netdev::get_interfaces();
+    interfaces.retain(|i| i.is_up() && !i.is_loopback() && !i.is_tun());
+    // A proxy may own the default route. Prefer the physical uplink before
+    // the candidate limit can crowd it out with virtual adapters.
+    interfaces.sort_by_cached_key(|i| (!i.is_physical(), i.gateway.is_none(), !i.default));
+    interfaces
+}
+
 pub(super) async fn gather(
     public_stun: bool,
     v4: Option<&UdpSocket>,
@@ -68,16 +77,14 @@ pub(super) async fn gather(
     cidr: Ipv4Net,
 ) -> Discovery {
     let (interfaces, (mut addresses, ipv6)) =
-        tokio::join!(tokio::task::spawn_blocking(netdev::get_interfaces), async {
+        tokio::join!(tokio::task::spawn_blocking(interfaces), async {
             if !public_stun {
                 return (vec![], vec![]);
             }
             let servers = resolve().await;
             tokio::join!(probe(v4, &servers, false), probe(v6, &servers, true))
         });
-    let mut interfaces = interfaces.unwrap_or_default();
-    interfaces.retain(|i| i.is_up() && !i.is_loopback() && !i.is_tun());
-    interfaces.sort_by_key(|i| !i.default);
+    let interfaces = interfaces.unwrap_or_default();
     // One mapping does not prove a cone NAT. Distinct mappings require
     // additional time to learn the actual port from authenticated peer probes.
     let symmetric = addresses.len() > 1;
