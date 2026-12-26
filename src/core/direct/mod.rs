@@ -4,12 +4,12 @@ mod discovery;
 mod punch;
 
 use super::engine::{Counters, Device, DirectPath, NetInfo, Status};
-use crate::proto::{ipv4_endpoints, Direct, DirectAddress, DirectStats};
+use crate::proto::{ipv4_endpoints, Direct, DirectStats};
 use bytes::Bytes;
 use quinn::Connection;
 use std::collections::HashMap;
 use std::io;
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -29,12 +29,12 @@ pub(super) struct Paths<D> {
     pub net: NetInfo,
     pub counters: Arc<Counters>,
     pub status: watch::Sender<Status>,
-    pub server: String,
+    pub public_stun: bool,
     pub signals: mpsc::Sender<Direct>,
 }
 
 struct Candidates {
-    addresses: Vec<DirectAddress>,
+    addresses: Vec<SocketAddr>,
     pin: [u8; 32],
 }
 
@@ -234,7 +234,7 @@ impl<D: Device> Paths<D> {
                 key,
             } => {
                 let (send, recv) = oneshot::channel();
-                let server = self.server.clone();
+                let public_stun = self.public_stun;
                 let net = self.net.clone();
                 let device = self.device.clone();
                 let counters = self.counters.clone();
@@ -243,7 +243,7 @@ impl<D: Device> Paths<D> {
                 let ready = ready.clone();
                 let task = table.tasks.spawn(async move {
                     let attempt = punch::Attempt {
-                        server,
+                        public_stun,
                         cidr: net.cidr(),
                         peer,
                         id,

@@ -8,6 +8,5 @@ pub mod proto;
 pub mod relay;
 pub mod ssh;
 pub mod store;
-pub mod stun;
 pub mod tls;
 pub mod ws;

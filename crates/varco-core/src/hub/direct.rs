@@ -1,10 +1,9 @@
 //! Direct-link signalling is scoped to a pair of live sessions. The address
 //! lease can outlive a connection but its pairing never does.
 use super::{Live, Network, State};
-use crate::proto::{Direct, DirectAddress, Frame};
+use crate::proto::{Direct, Frame};
 use crate::store::RelayRole;
-use crate::stun;
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::sync::mpsc;
 
@@ -124,11 +123,7 @@ impl Network {
                     return;
                 };
                 addresses.truncate(MAX_CANDIDATES);
-                addresses.retain_mut(|candidate| {
-                    let valid = self.validate(candidate, source, dest);
-                    candidate.proof.clear();
-                    valid
-                });
+                addresses.retain(|&addr| self.validate(addr, source, dest));
                 let update = Direct::Candidates {
                     peer: ip,
                     id,
@@ -148,8 +143,7 @@ impl Network {
         }
     }
 
-    fn validate(&self, candidate: &DirectAddress, source: IpAddr, dest: IpAddr) -> bool {
-        let addr = candidate.addr;
+    fn validate(&self, addr: SocketAddr, source: IpAddr, dest: IpAddr) -> bool {
         if addr.port() < 1024 {
             return false;
         }
@@ -168,7 +162,9 @@ impl Network {
             _ => return false,
         };
         // A claimed LAN address is meaningful only behind a common exit.
-        // An unrelated public IP needs a recent proof from that exact socket.
-        addr.ip() == source || (private && source == dest) || stun::verified(addr, &candidate.proof)
+        // Public STUN results are client claims. Only the authenticated
+        // control connection can establish the public address for this peer.
+        addr.ip() == source.to_canonical()
+            || (private && source.to_canonical() == dest.to_canonical())
     }
 }

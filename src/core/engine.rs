@@ -3,7 +3,9 @@
 use super::direct::{self, Control};
 use super::error::FailReason;
 use super::ssh::{self, store as ssh_store, ListenSource, SshService, SshState};
-use crate::credential::{decode_secret, encode_secret, wss_authority, Credential, Pin};
+use crate::credential::{
+    decode_secret, encode_secret, server_host, wss_authority, Credential, Pin,
+};
 use crate::embed::TicketId;
 use crate::proto::{
     read_frame, write_frame, Frame, Hello, ManagedKey, Member, MemberSsh, RedeemTicket,
@@ -19,7 +21,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::io;
-use std::net::Ipv4Addr;
+use std::net::{IpAddr, Ipv4Addr};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -382,9 +384,18 @@ pub(super) async fn run_with_directory<F: DeviceFactory>(
                     s.net = Some(net.clone());
                     s.member_ssh = member_ssh;
                 });
+                // A local relay should not expose the machine to external
+                // discovery or request a mapping from its gateway.
+                let public_stun = server_host(&credential.server).is_some_and(|host| {
+                    let host = host.trim_matches(['[', ']']).trim_end_matches('.');
+                    !host.eq_ignore_ascii_case("localhost")
+                        && !host
+                            .parse::<IpAddr>()
+                            .is_ok_and(|ip| ip.to_canonical().is_loopback())
+                });
                 let started = Instant::now();
                 let ended = tokio::select! {
-                    ended = run_session(stream, dev, &net, &status, &counters, queries, SessionConfig { key: directory.key.clone(), server: credential.server.clone() }) => ended,
+                    ended = run_session(stream, dev, &net, &status, &counters, queries, SessionConfig { key: directory.key.clone(), public_stun }) => ended,
                     _ = stop.changed() => break,
                 };
                 if started.elapsed() >= STABLE_SESSION {
@@ -633,7 +644,7 @@ enum SessionEnd {
 
 struct SessionConfig {
     key: watch::Sender<Option<ManagedKey>>,
-    server: String,
+    public_stun: bool,
 }
 
 async fn run_session<S, D>(
@@ -660,7 +671,7 @@ where
         net: net.clone(),
         counters: counters.clone(),
         status: status.clone(),
-        server: config.server,
+        public_stun: config.public_stun,
         signals,
     };
     tasks.spawn(async move {

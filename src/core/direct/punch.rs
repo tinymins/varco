@@ -15,7 +15,7 @@ use tokio::net::UdpSocket;
 use tokio::sync::{mpsc, oneshot};
 
 pub(super) struct Attempt {
-    pub server: String,
+    pub public_stun: bool,
     pub cidr: Ipv4Net,
     pub peer: Ipv4Addr,
     pub id: u64,
@@ -41,7 +41,7 @@ impl Attempt {
             return Err("无法绑定 UDP 端口");
         }
         let mut discovery =
-            discovery::gather(&self.server, v4.as_ref(), v6.as_ref(), self.cidr).await;
+            discovery::gather(self.public_stun, v4.as_ref(), v6.as_ref(), self.cidr).await;
         let identity = tls::generate_identity().map_err(|_| "无法创建直连身份")?;
         signals
             .send(Direct::Candidates {
@@ -53,7 +53,7 @@ impl Attempt {
             .await
             .map_err(|_| "会话结束")?;
         let remote = candidates.await.map_err(|_| "未收到对端地址")?;
-        let mut targets: Vec<_> = remote.addresses.iter().map(|a| a.addr).collect();
+        let mut targets = remote.addresses;
         targets.retain(|a| {
             if a.is_ipv4() {
                 v4.is_some()
@@ -235,7 +235,7 @@ async fn connect(
     // the relay. Bind proof of the other role to this exact TLS handshake.
     let mut binding = [0u8; 32];
     connection
-        .export_keying_material(&mut binding, b"EXPORTER-varco-direct-v2", b"")
+        .export_keying_material(&mut binding, b"EXPORTER-varco-direct-v3", b"")
         .map_err(|_| anyhow::anyhow!("no channel binding"))?;
     if initiator {
         let (mut send, mut recv) = connection.open_bi().await?;

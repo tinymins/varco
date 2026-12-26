@@ -7,7 +7,7 @@ use std::io;
 use std::net::{Ipv4Addr, SocketAddr};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-pub const VERSION: u32 = 2;
+pub const VERSION: u32 = 3;
 pub const MTU: u16 = 1280;
 /// Limit before authentication, and for anything a client sends afterwards.
 pub const MAX_CLIENT_FRAME: usize = 4096;
@@ -111,13 +111,6 @@ pub struct SshReply {
     pub info: Option<MemberSsh>,
 }
 
-/// A candidate, optionally carrying the STUN responder's proof of its source.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DirectAddress {
-    pub addr: SocketAddr,
-    pub proof: Vec<u8>,
-}
-
 /// Cumulative, self-reported traffic for one control connection, in the
 /// client's directions. A missing report is distinct from an observed zero.
 #[derive(Default, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -146,7 +139,7 @@ pub enum Direct {
     Candidates {
         peer: Ipv4Addr,
         id: u64,
-        addresses: Vec<DirectAddress>,
+        addresses: Vec<SocketAddr>,
         pin: [u8; 32],
     },
     Close {
