@@ -183,4 +183,16 @@ pub trait RelayStore: Send + Sync + 'static {
         rx_bytes: u64,
         tx_bytes: u64,
     ) -> impl Future<Output = Result<()>> + Send;
+
+    /// Hosts that account for direct traffic separately can persist both sets
+    /// of counters at the same session boundary.
+    fn disconnected_with_direct(
+        &self,
+        id: Self::ConnectionId,
+        rx_bytes: u64,
+        tx_bytes: u64,
+        _direct: crate::proto::DirectStats,
+    ) -> impl Future<Output = Result<()>> + Send {
+        self.disconnected(id, rx_bytes, tx_bytes)
+    }
 }

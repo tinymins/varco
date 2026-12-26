@@ -1,12 +1,13 @@
 //! Connect, keep alive and reconnect. The virtual NIC sits behind [`Device`] so
 //! everything here can be tested over real TLS without root.
+use super::direct::{self, Control};
 use super::error::FailReason;
 use super::ssh::{self, store as ssh_store, ListenSource, SshService, SshState};
 use crate::credential::{decode_secret, encode_secret, wss_authority, Credential, Pin};
 use crate::embed::TicketId;
 use crate::proto::{
-    ipv4_endpoints, read_frame, write_frame, Frame, Hello, ManagedKey, Member, MemberSsh,
-    RedeemTicket, RejectReason, SshQuery, SshReply, Welcome, MAX_SERVER_FRAME, VERSION,
+    read_frame, write_frame, Frame, Hello, ManagedKey, Member, MemberSsh, RedeemTicket,
+    RejectReason, SshQuery, SshReply, Welcome, MAX_SERVER_FRAME, VERSION,
 };
 use crate::tls;
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD as B64, Engine};
@@ -15,6 +16,7 @@ use ipnet::Ipv4Net;
 use rand::{Rng, RngCore};
 use rustls::pki_types::ServerName;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::future::Future;
 use std::io;
 use std::net::Ipv4Addr;
@@ -30,7 +32,7 @@ use tracing::{debug, info, warn};
 use varco_core::ws::{BinaryStream, Incoming, MAX_MESSAGE};
 
 pub(super) const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
-const HEARTBEAT: Duration = Duration::from_secs(10);
+const HEARTBEAT: Duration = Duration::from_secs(2);
 const READ_TIMEOUT: Duration = Duration::from_secs(30);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_BACKOFF_SECS: u64 = 30;
@@ -38,7 +40,6 @@ const MAX_BACKOFF_SECS: u64 = 30;
 /// that accepts and then immediately drops us is not hammered.
 const STABLE_SESSION: Duration = Duration::from_secs(10);
 const OUT_QUEUE: usize = 256;
-const MAX_DEVICE_PACKET: usize = 2048;
 
 pub trait Device: Send + Sync + 'static {
     fn recv(&self, buf: &mut [u8]) -> impl Future<Output = io::Result<usize>> + Send;
@@ -84,12 +85,20 @@ pub enum Phase {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DirectPath {
+    Probing,
+    Connected { lan: bool, ipv6: bool, rtt_ms: u64 },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Status {
     pub phase: Phase,
     /// Stays set while reconnecting, so the screen keeps showing the network.
     pub net: Option<NetInfo>,
     pub members: Vec<Member>,
     pub rtt_ms: Option<u64>,
+    #[serde(default)]
+    pub direct: BTreeMap<Ipv4Addr, DirectPath>,
     pub(crate) member_ssh: bool,
     pub(crate) ssh_reply: Option<Box<SshReply>>,
 }
@@ -101,6 +110,7 @@ impl Default for Status {
             net: None,
             members: Vec::new(),
             rtt_ms: None,
+            direct: BTreeMap::new(),
             member_ssh: false,
             ssh_reply: None,
         }
@@ -374,7 +384,7 @@ pub(super) async fn run_with_directory<F: DeviceFactory>(
                 });
                 let started = Instant::now();
                 let ended = tokio::select! {
-                    ended = run_session(stream, dev, &net, &status, &counters, queries, directory.key.clone()) => ended,
+                    ended = run_session(stream, dev, &net, &status, &counters, queries, SessionConfig { key: directory.key.clone(), server: credential.server.clone() }) => ended,
                     _ = stop.changed() => break,
                 };
                 if started.elapsed() >= STABLE_SESSION {
@@ -386,6 +396,7 @@ pub(super) async fn run_with_directory<F: DeviceFactory>(
                 }
                 status.send_modify(|s| {
                     s.rtt_ms = None;
+                    s.direct.clear();
                     s.member_ssh = false;
                     s.ssh_reply = None;
                 });
@@ -419,7 +430,10 @@ pub(super) async fn run_with_directory<F: DeviceFactory>(
         }
     }
     drop(device);
-    set_phase(&status, Phase::Stopped);
+    status.send_modify(|s| {
+        s.direct.clear();
+        s.phase = Phase::Stopped;
+    });
 }
 
 pub(super) trait RelayIo: AsyncRead + AsyncWrite + Unpin + Send {}
@@ -617,6 +631,11 @@ enum SessionEnd {
     Device(String),
 }
 
+struct SessionConfig {
+    key: watch::Sender<Option<ManagedKey>>,
+    server: String,
+}
+
 async fn run_session<S, D>(
     stream: S,
     device: Arc<D>,
@@ -624,7 +643,7 @@ async fn run_session<S, D>(
     status: &watch::Sender<Status>,
     counters: &Arc<Counters>,
     queries: Option<DirectorySession>,
-    key: watch::Sender<Option<ManagedKey>>,
+    config: SessionConfig,
 ) -> SessionEnd
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -632,22 +651,33 @@ where
 {
     let (reader, writer) = split(stream);
     let (out_tx, out_rx) = mpsc::channel(OUT_QUEUE);
+    let (signals, to_relay) = mpsc::channel(64);
+    let (control, from_relay) = mpsc::channel(64);
     let origin = Instant::now();
     let mut tasks = tokio::task::JoinSet::new();
-    tasks.spawn(pump_device(
-        device.clone(),
-        net.clone(),
-        out_tx,
-        counters.clone(),
-    ));
-    tasks.spawn(write_loop(writer, out_rx, origin, queries));
+    let paths = direct::Paths {
+        device: device.clone(),
+        net: net.clone(),
+        counters: counters.clone(),
+        status: status.clone(),
+        server: config.server,
+        signals,
+    };
+    tasks.spawn(async move {
+        match paths.pump(from_relay, out_tx).await {
+            Ok(()) => SessionEnd::Network("control channel closed".into()),
+            Err(error) => SessionEnd::Device(error.to_string()),
+        }
+    });
+    tasks.spawn(write_loop(writer, out_rx, origin, queries, to_relay));
     tasks.spawn(read_loop(
         reader,
         device,
         status.clone(),
         counters.clone(),
         origin,
-        key,
+        config.key,
+        control,
     ));
     let ended = match tasks.join_next().await {
         Some(Ok(ended)) => ended,
@@ -659,45 +689,19 @@ where
     ended
 }
 
-/// Reads the NIC. Forwards only packets for the mesh, and drops rather than
-/// waits when the connection is behind, leaving congestion control to inner TCP.
-async fn pump_device<D: Device>(
-    device: Arc<D>,
-    net: NetInfo,
-    out: mpsc::Sender<Bytes>,
-    counters: Arc<Counters>,
-) -> SessionEnd {
-    let cidr = net.cidr();
-    let broadcast = cidr.broadcast();
-    let mut buf = vec![0u8; MAX_DEVICE_PACKET];
-    loop {
-        let len = match device.recv(&mut buf).await {
-            Ok(len) => len,
-            Err(error) => return SessionEnd::Device(error.to_string()),
-        };
-        let Some((_, dst)) = ipv4_endpoints(&buf[..len]) else {
-            continue;
-        };
-        if !cidr.contains(&dst) || dst == net.ip || dst == broadcast {
-            continue;
-        }
-        if out.try_send(Bytes::copy_from_slice(&buf[..len])).is_ok() {
-            counters.tx_bytes.fetch_add(len as u64, Ordering::Relaxed);
-        }
-    }
-}
-
 async fn write_loop<W: AsyncWrite + Unpin>(
     mut writer: W,
     mut out: mpsc::Receiver<Bytes>,
     origin: Instant,
     mut queries: Option<DirectorySession>,
+    mut signals: mpsc::Receiver<crate::proto::Direct>,
 ) -> SessionEnd {
     let mut heartbeat = tokio::time::interval(HEARTBEAT);
     loop {
         let frame = tokio::select! {
             _ = heartbeat.tick() => Frame::Ping(origin.elapsed().as_millis() as u64),
             frame = async { queries.as_mut().unwrap().next().await }, if queries.is_some() => frame,
+            Some(signal) = signals.recv() => Frame::Direct(signal),
             packet = out.recv() => match packet {
                 Some(packet) => Frame::Packet(packet),
                 None => return SessionEnd::Network("device pump stopped".to_owned()),
@@ -718,6 +722,7 @@ async fn read_loop<R: AsyncRead + Unpin, D: Device>(
     counters: Arc<Counters>,
     origin: Instant,
     key: watch::Sender<Option<ManagedKey>>,
+    control: mpsc::Sender<Control>,
 ) -> SessionEnd {
     loop {
         let frame =
@@ -738,7 +743,16 @@ async fn read_loop<R: AsyncRead + Unpin, D: Device>(
                     debug!(%error, "device write failed");
                 }
             }
+            Frame::Direct(signal) => {
+                if control.send(Control::Signal(signal)).await.is_err() {
+                    return SessionEnd::Network("control channel closed".into());
+                }
+            }
             Frame::Pong(sent_at) => {
+                let _ = control.try_send(Control::Pong(
+                    origin
+                        + Duration::from_millis(sent_at.min(origin.elapsed().as_millis() as u64)),
+                ));
                 let rtt = (origin.elapsed().as_millis() as u64).saturating_sub(sent_at);
                 status.send_if_modified(|s| {
                     let changed = s.rtt_ms != Some(rtt);

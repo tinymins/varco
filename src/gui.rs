@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use tokio::runtime::Handle;
 use varco::core::authorization::Prompt;
 use varco::core::backend::{self, ClientRun, Connection};
-use varco::core::engine::{Phase, Status};
+use varco::core::engine::{DirectPath, Phase, Status};
 use varco::core::error::FailReason;
 use varco::core::managed::{Access, KeyWatch};
 use varco::core::ssh::identity::Identity;
@@ -281,8 +281,27 @@ fn set_assist_failure(app: &App, title: &str, can_retry: bool) {
     app.set_assist_can_retry(can_retry);
 }
 
-fn member_row(member: &Member, local_ip: Ipv4Addr) -> MemberRow {
+fn member_row(member: &Member, local_ip: Ipv4Addr, status: &Status) -> MemberRow {
+    let route = if member.ip == local_ip || status.phase != Phase::Connected {
+        String::new()
+    } else {
+        match status.direct.get(&member.ip) {
+            Some(DirectPath::Probing) => "中继 · 打洞中".into(),
+            Some(DirectPath::Connected { lan, ipv6, rtt_ms }) => {
+                let kind = if *lan {
+                    "局域网"
+                } else if *ipv6 {
+                    "IPv6"
+                } else {
+                    "P2P"
+                };
+                format!("{kind}直连 · {rtt_ms} ms")
+            }
+            None => "中继".into(),
+        }
+    };
     MemberRow {
+        route: route.into(),
         hostname: member.hostname.as_str().into(),
         ip: member.ip.to_string().into(),
         is_self: member.ip == local_ip,
@@ -311,7 +330,7 @@ fn show_status(app: &App, status: &Status) {
         app.set_network(net.network.as_str().into());
         app.set_ip(net.ip.to_string().into());
         app.set_cidr(net.cidr().to_string().into());
-        let rows = status.members.iter().map(|m| member_row(m, net.ip));
+        let rows = status.members.iter().map(|m| member_row(m, net.ip, status));
         #[cfg(varco_custom_ui)]
         let rows = {
             let query = app.get_search().trim().to_lowercase();
@@ -388,7 +407,7 @@ fn tick(
                         .members
                         .iter()
                         .find(|m| m.ip == net.ip)
-                        .map(|m| member_row(m, net.ip))
+                        .map(|m| member_row(m, net.ip, &status))
                 });
                 app.set_assist_member(local.unwrap_or_default());
                 app.set_assist_ready(ready);

@@ -1,6 +1,8 @@
 //! Membership, address allocation and the forwarding rule. Holds no socket I/O, so
 //! the security-relevant logic can be tested directly.
-use crate::proto::{ipv4_endpoints, Member, MemberSsh, RejectReason};
+mod direct;
+
+use crate::proto::{ipv4_endpoints, DirectStats, Frame, Member, MemberSsh, RejectReason};
 use crate::store::{client_key, RelayRole, Workspace, WorkspaceId};
 use bytes::Bytes;
 use ipnet::Ipv4Net;
@@ -21,6 +23,7 @@ const MAX_HOSTNAME: usize = 64;
 pub struct Traffic {
     rx: AtomicU64,
     tx: AtomicU64,
+    pub(super) direct: Mutex<DirectStats>,
 }
 
 impl Traffic {
@@ -40,6 +43,8 @@ impl Traffic {
 
 struct Live {
     role: RelayRole,
+    control: Option<mpsc::Sender<Frame>>,
+    pairs: HashMap<Ipv4Addr, u64>,
     recheck: Arc<Notify>,
     session_id: u64,
     ssh: Option<MemberSsh>,
@@ -429,6 +434,8 @@ impl Hub {
         let recheck = Arc::new(Notify::new());
         let live = Live {
             role,
+            control: None,
+            pairs: HashMap::new(),
             recheck: recheck.clone(),
             session_id,
             ssh: None,
@@ -440,12 +447,14 @@ impl Hub {
         match state.leases.get_mut(client_id) {
             Some(lease) => {
                 // A reconnect can arrive before the old connection is seen to die.
-                if let Some(old) = lease.live.replace(live) {
-                    old.kick.notify_one();
-                }
+                let previous = lease.live.replace(live);
                 lease.hostname = hostname.clone();
                 if let Some(details) = details {
                     lease.details = details;
+                }
+                if let Some(old) = previous {
+                    old.kick.notify_one();
+                    state.close_pairs(ip, old);
                 }
             }
             None => {
@@ -496,8 +505,9 @@ impl Hub {
             .as_ref()
             .is_some_and(|live| live.session_id == session.session_id)
         {
-            lease.live = None;
+            let old = lease.live.take().expect("matched live session");
             lease.offline_since = now;
+            state.close_pairs(session.ip, old);
             publish_members(net, state);
         }
     }

@@ -4,10 +4,10 @@ use bytes::{BufMut, Bytes, BytesMut};
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::io;
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, SocketAddr};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 2;
 pub const MTU: u16 = 1280;
 /// Limit before authentication, and for anything a client sends afterwards.
 pub const MAX_CLIENT_FRAME: usize = 4096;
@@ -32,6 +32,7 @@ const T_DEVICE_REQUEST: u8 = 15;
 const T_DEVICE_CHALLENGE: u8 = 16;
 const T_DEVICE_PROOF: u8 = 17;
 const T_DEVICE_PENDING: u8 = 18;
+const T_DIRECT: u8 = 19;
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Hello {
@@ -110,6 +111,64 @@ pub struct SshReply {
     pub info: Option<MemberSsh>,
 }
 
+/// A candidate, optionally carrying the STUN responder's proof of its source.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DirectAddress {
+    pub addr: SocketAddr,
+    pub proof: Vec<u8>,
+}
+
+/// Cumulative, self-reported traffic for one control connection, in the
+/// client's directions. A missing report is distinct from an observed zero.
+#[derive(Default, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DirectStats {
+    pub rx_bytes: u64,
+    pub tx_bytes: u64,
+    pub succeeded: u32,
+    pub failed: u32,
+    pub last_failure: Option<String>,
+    pub reported: bool,
+}
+
+/// Sent exclusively inside the authenticated stream. The relay assigns the
+/// pair id and rewrites peer to the other party's virtual IP on delivery.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Direct {
+    Request {
+        peer: Ipv4Addr,
+    },
+    Offer {
+        peer: Ipv4Addr,
+        id: u64,
+        initiator: bool,
+        key: [u8; 32],
+    },
+    Candidates {
+        peer: Ipv4Addr,
+        id: u64,
+        addresses: Vec<DirectAddress>,
+        pin: [u8; 32],
+    },
+    Close {
+        peer: Ipv4Addr,
+        id: u64,
+    },
+    Report(DirectStats),
+}
+
+impl fmt::Debug for Direct {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // Never log pair keys or private addresses in unexpected-frame errors.
+        f.write_str(match self {
+            Self::Request { .. } => "Request",
+            Self::Offer { .. } => "Offer",
+            Self::Candidates { .. } => "Candidates",
+            Self::Close { .. } => "Close",
+            Self::Report(_) => "Report",
+        })
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Frame {
     Hello(Hello),
@@ -131,6 +190,7 @@ pub enum Frame {
     DeviceChallenge([u8; 32]),
     DeviceProof(Vec<u8>),
     DevicePending(DevicePending),
+    Direct(Direct),
 }
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -217,6 +277,7 @@ impl Frame {
             Frame::DeviceChallenge(v) => (T_DEVICE_CHALLENGE, Some(v.to_vec())),
             Frame::DeviceProof(v) => (T_DEVICE_PROOF, Some(v.clone())),
             Frame::DevicePending(v) => (T_DEVICE_PENDING, Some(serde_json::to_vec(v)?)),
+            Frame::Direct(v) => (T_DIRECT, Some(serde_json::to_vec(v)?)),
             Frame::Packet(_) => (T_PACKET, None),
             Frame::Ping(_) => (T_PING, None),
             Frame::Pong(_) => (T_PONG, None),
@@ -260,6 +321,7 @@ impl Frame {
             T_SSH_UPDATE => Frame::SshUpdate(serde_json::from_slice(&body)?),
             T_SSH_QUERY => Frame::SshQuery(serde_json::from_slice(&body)?),
             T_SSH_REPLY => Frame::SshReply(serde_json::from_slice(&body)?),
+            T_DIRECT => Frame::Direct(serde_json::from_slice(&body)?),
             T_PACKET => Frame::Packet(body),
             T_PING => Frame::Ping(nonce(&body)?),
             T_PONG => Frame::Pong(nonce(&body)?),

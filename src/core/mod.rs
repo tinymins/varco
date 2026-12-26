@@ -2,6 +2,7 @@
 pub mod authorization;
 pub mod backend;
 pub mod device;
+mod direct;
 pub mod engine;
 pub mod error;
 #[cfg(unix)]

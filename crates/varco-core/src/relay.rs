@@ -4,8 +4,8 @@ use crate::device;
 use crate::embed::TicketId;
 use crate::hub::{Details, Forward, Hub, Network, Session, Traffic};
 use crate::proto::{
-    read_frame, write_frame, Frame, Hello, ManagedKey, RedeemTicket, RejectReason, SshReply,
-    TicketRedeemed, Welcome, MAX_CLIENT_FRAME, MTU, VERSION,
+    read_frame, write_frame, Direct, Frame, Hello, ManagedKey, RedeemTicket, RejectReason,
+    SshReply, TicketRedeemed, Welcome, MAX_CLIENT_FRAME, MTU, VERSION,
 };
 use crate::store::{
     unix_now, Admission, Client, DeviceOutcome, NewConnection, Refusal, RelayRole, RelayStore,
@@ -301,7 +301,10 @@ impl<H: RelayStore> Relay<H> {
                 None
             }
         };
-        let (reply_tx, reply_rx) = mpsc::channel(8);
+        let (reply_tx, reply_rx) = mpsc::channel(64);
+        session
+            .network
+            .register_control(session.ip, session.session_id, reply_tx.clone());
         let (subscribe, subscription) = oneshot::channel();
         let packets = std::mem::replace(&mut session.rx, mpsc::channel(1).1);
         let traffic = session.traffic.clone();
@@ -348,9 +351,10 @@ impl<H: RelayStore> Relay<H> {
         info!(network = %session.network_name, hostname = %session.hostname, ip = %session.ip, "member offline");
         drop(membership);
         if let Some(id) = record {
+            let direct = traffic.direct.lock().expect("stats lock poisoned").clone();
             if let Err(detail) = self
                 .store
-                .disconnected(id, traffic.rx(), traffic.tx())
+                .disconnected_with_direct(id, traffic.rx(), traffic.tx(), direct)
                 .await
             {
                 warn!(%detail, "connection end not recorded");
@@ -499,6 +503,8 @@ async fn read_loop<R: AsyncRead + Unpin>(
     mut first: Option<Frame>,
 ) {
     let mut subscribe = Some(subscribe);
+    let mut window = Instant::now();
+    let mut signals = 0;
     loop {
         let frame = if let Some(frame) = first.take() {
             frame
@@ -529,6 +535,32 @@ async fn read_loop<R: AsyncRead + Unpin>(
             Frame::Ping(nonce) => {
                 // A full channel means pongs are not draining; the idle timer handles that.
                 let _ = replies.try_send(Frame::Pong(nonce));
+            }
+            Frame::Direct(Direct::Report(mut stats)) => {
+                // Never count client reports as traffic observed by the relay.
+                stats.reported = true;
+                stats.last_failure = stats.last_failure.map(|reason| {
+                    reason
+                        .chars()
+                        .filter(|c| !c.is_control())
+                        .take(128)
+                        .collect()
+                });
+                *traffic.direct.lock().expect("stats lock poisoned") = stats;
+            }
+            Frame::Direct(signal) => {
+                // Close must get through even when new attempts are throttled.
+                if !matches!(signal, Direct::Close { .. }) {
+                    if window.elapsed() >= Duration::from_secs(1) {
+                        window = Instant::now();
+                        signals = 0;
+                    }
+                    if signals >= 32 {
+                        continue;
+                    }
+                    signals += 1;
+                }
+                network.direct(ip, session_id, signal);
             }
             Frame::SshUpdate(ssh) => network.set_ssh(ip, session_id, ssh),
             Frame::RedeemTicket(req) => {

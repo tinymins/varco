@@ -1,7 +1,7 @@
 import { Button, CheckBox, LineEdit, AboutSlint, ScrollView, Switch } from "std-widgets.slint";
 import "../assets/fonts/NotoSansSC-Subset.otf";
 
-export struct MemberRow { hostname: string, ip: string, is-self: bool }
+export struct MemberRow { hostname: string, ip: string, is-self: bool, route: string }
 
 component Row {
     in property <string> label;
@@ -381,14 +381,17 @@ export component App inherits Window {
                     Rectangle { horizontal-stretch: 1; }
                 }
                 Row { label: "网段"; value: root.cidr; }
-                Row { label: "延迟"; value: root.latency; }
+                Row { label: "中继延迟"; value: root.latency; }
                 Row { label: "上行"; value: root.upload; }
                 Row { label: "下行"; value: root.download; }
                 Text { text: "在线成员"; color: #666; }
                 for member in root.members: HorizontalLayout {
                     spacing: 8px;
                     Text { text: member.is-self ? "本机" : ""; width: 40px; color: #666; vertical-alignment: center; }
-                    Text { text: member.ip; vertical-alignment: center; }
+                    VerticalLayout {
+                        Text { text: member.ip; vertical-alignment: center; }
+                        if member.route != "": Text { text: member.route; color: #666; font-size: 12px; }
+                    }
                     Text { text: member.hostname; horizontal-stretch: 1; overflow: elide; vertical-alignment: center; }
                     Button {
                         text: root.copied-member == member.ip ? "已复制" : "复制";
