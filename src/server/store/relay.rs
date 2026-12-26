@@ -1,4 +1,5 @@
 //! SQLite policy and accounting for the shared relay.
+use super::devices::{assistant_code, controller_session};
 use super::{unix_now, AdmitError, NewConnection, Reservation, Store, UseDetails, WorkspaceId};
 use crate::credential::Secret;
 use crate::embed::TicketId;
@@ -6,8 +7,10 @@ use crate::proto::RejectReason;
 use anyhow::Result;
 use std::net::IpAddr;
 use std::sync::Arc;
+use varco_core::device::DeviceRequest;
 use varco_core::store::{
-    Admission, Client, Refusal, RelayStore, TicketGrant, TicketRole, TicketUse,
+    Admission, Client, DeviceOutcome, Refusal, RelayRole, RelayStore, TicketGrant, TicketRole,
+    TicketUse,
 };
 
 impl RelayStore for Store {
@@ -24,17 +27,23 @@ impl RelayStore for Store {
         client: Client<'_>,
     ) -> Result<Admission<Reservation>, Refusal> {
         let now = unix_now();
+        let (base, managed) = self
+            .network_credential(secret, client, now)
+            .map_err(Refusal::internal)?;
+        let lease_id = self
+            .role(managed.as_deref().unwrap_or_default())
+            .lease_id(client.client_id);
         let blocked = |workspace| {
-            self.blocked(workspace, client.client_id, client.device, client.peer, now)
+            self.blocked(workspace, &lease_id, client.device, client.peer, now)
                 .map_err(Refusal::internal)
         };
-        let admitted = match self.admit_code(secret, client.client_id, now) {
+        let admitted = match self.admit_code(&base, &lease_id, now) {
             Ok(Some(admitted)) => admitted,
             Ok(None) => return Err(RejectReason::InvalidCredential.into()),
             Err(AdmitError::Reject(reason)) => {
                 // A ban takes precedence over a Code's exhausted use count.
                 if let Some(workspace) = self
-                    .lookup_code_workspace(secret)
+                    .lookup_code_workspace(&base)
                     .map_err(Refusal::internal)?
                 {
                     if blocked(workspace)? {
@@ -50,7 +59,7 @@ impl RelayStore for Store {
         }
         Ok(Admission {
             workspace: admitted.workspace,
-            code_id: admitted.code_id,
+            code_id: managed.unwrap_or(admitted.code_id),
             reservation: admitted.reservation,
         })
     }
@@ -62,11 +71,42 @@ impl RelayStore for Store {
         client: Client<'_>,
     ) -> Result<bool> {
         let now = unix_now();
-        Ok(
-            !self.blocked(workspace, client.client_id, client.device, client.peer, now)?
-                && self.code_is_live(code_id)?
-                && !self.globally_banned_ip(client.peer, now),
-        )
+        let lease_id = self.role(code_id).lease_id(client.client_id);
+        if self.blocked(workspace, &lease_id, client.device, client.peer, now)?
+            || self.globally_banned_ip(client.peer, now)
+        {
+            return Ok(false);
+        }
+        if let Some(session) = controller_session(code_id) {
+            return Ok(self.renew_controller(workspace, session, client, now)?);
+        }
+        Ok(self.code_is_live(self.member_code(code_id))?)
+    }
+
+    fn role(&self, code: &str) -> RelayRole {
+        if controller_session(code).is_some() {
+            RelayRole::Controller
+        } else if code.ends_with(":assistant") {
+            RelayRole::Assistant
+        } else {
+            RelayRole::Peer
+        }
+    }
+
+    fn member_code<'a>(&self, code: &'a str) -> &'a str {
+        code.split_once(':').map_or(code, |(id, _)| id)
+    }
+
+    async fn authenticate_device(
+        &self,
+        req: &DeviceRequest,
+        peer: IpAddr,
+    ) -> Result<DeviceOutcome, Refusal> {
+        self.device(req, peer, unix_now())
+            .map_err(|error| match error {
+                AdmitError::Reject(reason) => Refusal::Reject(reason),
+                AdmitError::Db(detail) => Refusal::internal(detail),
+            })
     }
 
     async fn confirm_use(&self, reservation: Reservation, details: UseDetails<'_>) -> Result<()> {
@@ -78,7 +118,7 @@ impl RelayStore for Store {
         ticket: &TicketId,
         usage: TicketUse,
     ) -> Result<TicketGrant, Refusal> {
-        let record = match usage {
+        let mut record = match usage {
             TicketUse::Redeem(peer) => {
                 let now = unix_now();
                 let blocked = |workspace| {
@@ -114,13 +154,21 @@ impl RelayStore for Store {
                 ssh_pubkey: record.ssh_pubkey,
             }
         } else if record.controller {
-            TicketRole::Controller {
-                private_key: self
-                    .controller_key(ticket)
-                    .map_err(Refusal::internal)?
-                    .ok_or(RejectReason::InvalidCredential)?,
-            }
+            let TicketUse::Refresh(code) = usage else {
+                return Err(Refusal::DeviceRequired);
+            };
+            let session = controller_session(&code).ok_or(RejectReason::InvalidCredential)?;
+            let private_key = self
+                .refresh_controller(ticket, session, unix_now())
+                .map_err(Refusal::internal)?
+                .ok_or(RejectReason::InvalidCredential)?;
+            record.code_id = code;
+            // The relay retains the live secret, only its digest is stored.
+            record.secret = [0; 32];
+            TicketRole::Controller { private_key }
         } else {
+            record.secret = self.assistant_secret(&record).map_err(Refusal::internal)?;
+            record.code_id = assistant_code(&record.code_id);
             TicketRole::Assistant {
                 public_key: record.ssh_pubkey.ok_or(RejectReason::InvalidCredential)?,
             }
@@ -134,7 +182,16 @@ impl RelayStore for Store {
     }
 
     async fn connected(&self, connection: NewConnection<'_>) -> Result<i64> {
-        Ok(self.open_connection(&connection, unix_now())?)
+        let code = connection.code_id.unwrap_or_default();
+        let lease_id = self.role(code).lease_id(connection.client);
+        Ok(self.open_connection(
+            &NewConnection {
+                client: &lease_id,
+                code_id: connection.code_id.map(|s| self.member_code(s)),
+                ..connection
+            },
+            unix_now(),
+        )?)
     }
 
     async fn disconnected(&self, id: i64, rx_bytes: u64, tx_bytes: u64) -> Result<()> {

@@ -574,6 +574,33 @@ fn raise_window(app: &App) {
     });
 }
 
+#[cfg(not(varco_custom_ui))]
+fn install_appearance(app: &App) {
+    app.set_version(env!("CARGO_PKG_VERSION").into());
+    let Some(base) = dirs::config_dir() else {
+        return;
+    };
+    let dir = base.join("varco");
+    let path = dir.join("appearance");
+    app.set_appearance(match std::fs::read_to_string(&path).as_deref() {
+        Ok("dark") => Appearance::Dark,
+        Ok("light") => Appearance::Light,
+        _ => Appearance::System,
+    });
+    // A read-only profile must not prevent joining or changing this window.
+    app.on_remember_appearance(move |appearance| {
+        let name = match appearance {
+            Appearance::Dark => "dark",
+            Appearance::Light => "light",
+            Appearance::System => "system",
+        };
+        if let Err(error) = std::fs::create_dir_all(&dir).and_then(|()| std::fs::write(&path, name))
+        {
+            tracing::warn!(%error, "could not save appearance");
+        }
+    });
+}
+
 #[cfg(varco_custom_ui)]
 fn install_custom_ui(app: &App, session: Rc<RefCell<Option<Session>>>) {
     use slint::winit_030::WinitWindowAccessor;
@@ -620,10 +647,8 @@ fn install_custom_ui(app: &App, session: Rc<RefCell<Option<Session>>>) {
 // Ticket redemption starts in the compact view. Only the resolved role
 // determines which window to display, regardless of the filename prefix.
 fn select_role(app: &App, assist: bool) {
-    #[cfg(varco_custom_ui)]
     let changed = app.get_assist_mode() != assist;
     app.set_assist_mode(assist);
-    #[cfg(varco_custom_ui)]
     if changed {
         app.window().set_maximized(false);
         app.window().set_size(slint::LogicalSize::new(
@@ -1156,6 +1181,8 @@ pub fn run(runtime: Handle, launch: &Launch) -> Result<(), slint::PlatformError>
     selector.select()?;
 
     let app = App::new()?;
+    #[cfg(not(varco_custom_ui))]
+    install_appearance(&app);
     #[cfg(windows)]
     {
         *repaint_target.borrow_mut() = app.as_weak();

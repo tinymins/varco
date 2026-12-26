@@ -1,0 +1,223 @@
+import { Palette } from "std-widgets.slint";
+
+export enum Appearance { system, light, dark }
+
+export global Theme {
+    // Fluent resolves the system preference when the explicit override is removed.
+    private property <color> surface: Palette.background;
+    out property <bool> dark: surface.red < 128;
+    out property <color> canvas: dark ? #111112 : #f6f6f7;
+    out property <color> panel: dark ? #1d1d1f : #fff;
+    out property <color> line: dark ? #343437 : #e2e2e5;
+    out property <color> hover: dark ? #303032 : #ebebed;
+    out property <color> ink: dark ? #fafafa : #161617;
+    out property <color> subtle: dark ? #ababaf : #66666b;
+    out property <color> disabled: dark ? #77777a : #909095;
+    out property <color> warning: dark ? #ff9797 : #aa2929;
+}
+
+export component Label inherits Text {
+    color: Theme.ink;
+    vertical-alignment: center;
+    overflow: elide;
+}
+
+export component Caption inherits Label {
+    font-size: 13px;
+    color: Theme.subtle;
+}
+
+export component Heading inherits Label {
+    font-size: 23px;
+    font-weight: 700;
+    horizontal-alignment: center;
+}
+
+export component Panel inherits Rectangle {
+    border-color: Theme.line;
+    border-width: 1px;
+    border-radius: 15px;
+    background: Theme.panel;
+}
+
+component Control inherits Rectangle {
+    in property <bool> enabled: true;
+    out property <bool> hovered: area.has-hover && root.enabled;
+    out property <bool> pressed: area.pressed;
+    callback activated();
+    accessible-role: button;
+    accessible-enabled: root.enabled;
+    accessible-action-default => { if root.enabled { root.activated(); } }
+    forward-focus: focus;
+    border-width: 1px;
+    border-radius: 9px;
+    border-color: focus.has-focus ? Theme.ink : transparent;
+    focus := FocusScope {
+        enabled: root.enabled;
+        key-pressed(key) => {
+            if key.text == " " || key.text == Key.Return {
+                if !key.repeat { root.activated(); }
+                return accept;
+            }
+            return reject;
+        }
+    }
+    area := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: pointer;
+        clicked => { root.activated(); }
+    }
+    @children
+}
+
+export component Action inherits Control {
+    in property <string> text;
+    in property <bool> primary;
+    in property <bool> compact;
+    in property <bool> quiet;
+    accessible-label: root.text;
+    height: root.compact ? 30px : 42px;
+    min-width: 56px;
+    opacity: root.pressed ? 0.65 : 1;
+    background: root.primary ? (!root.enabled ? Theme.line : root.hovered ? Theme.ink.transparentize(12%) : Theme.ink)
+        : root.hovered ? Theme.hover : root.quiet ? transparent : Theme.panel;
+    Rectangle {
+        border-color: root.quiet || root.primary ? transparent : Theme.line;
+        border-width: 1px;
+        border-radius: root.border-radius;
+    }
+    Label {
+        text: root.text;
+        horizontal-alignment: center;
+        font-size: root.compact ? 13px : 14px;
+        font-weight: root.primary ? 600 : 500;
+        color: !root.enabled ? Theme.disabled : root.primary ? Theme.canvas : root.quiet && !root.hovered ? Theme.subtle : Theme.ink;
+    }
+}
+
+component Mode inherits Control {
+    in property <image> glyph;
+    in property <bool> selected;
+    width: 32px;
+    height: 26px;
+    border-radius: 7px;
+    accessible-checked: root.selected;
+    accessible-checkable: true;
+    background: root.selected ? Theme.panel : root.hovered ? Theme.line : transparent;
+    Image {
+        width: 16px; height: 16px;
+        source: root.glyph;
+        colorize: root.selected || root.hovered ? Theme.ink : Theme.subtle;
+    }
+}
+
+export component AppearancePicker inherits Rectangle {
+    in property <Appearance> mode;
+    callback choose(Appearance);
+    width: 104px; height: 32px;
+    background: Theme.hover;
+    border-radius: 10px;
+    HorizontalLayout {
+        padding: 3px; spacing: 1px;
+        Mode {
+            accessible-label: "跟随系统";
+            glyph: @image-url("system.svg");
+            selected: root.mode == Appearance.system;
+            activated => { root.choose(Appearance.system); }
+        }
+        Mode {
+            accessible-label: "浅色";
+            glyph: @image-url("light.svg");
+            selected: root.mode == Appearance.light;
+            activated => { root.choose(Appearance.light); }
+        }
+        Mode {
+            accessible-label: "深色";
+            glyph: @image-url("dark.svg");
+            selected: root.mode == Appearance.dark;
+            activated => { root.choose(Appearance.dark); }
+        }
+    }
+}
+
+export component Toggle inherits Control {
+    in-out property <bool> checked;
+    in property <string> text;
+    callback toggled(bool);
+    accessible-role: checkbox;
+    accessible-checked: root.checked;
+    accessible-checkable: true;
+    accessible-label: root.text;
+    height: 34px;
+    activated => {
+        root.checked = !root.checked;
+        root.toggled(root.checked);
+    }
+    Label { x: 2px; width: parent.width - 50px; text: root.text; }
+    Rectangle {
+        x: parent.width - 40px; height: 22px; width: 38px;
+        border-radius: 11px;
+        background: root.checked ? Theme.ink : root.hovered ? Theme.disabled : Theme.subtle;
+        opacity: root.enabled ? 1 : 0.45;
+        Rectangle {
+            x: root.checked ? 19px : 3px;
+            width: 16px; height: 16px; border-radius: 8px;
+            background: Theme.panel;
+            animate x { duration: 120ms; easing: ease-out; }
+        }
+    }
+}
+
+export component Field inherits Rectangle {
+    in property <string> placeholder;
+    in property <bool> enabled: true;
+    in-out property <string> text <=> input.text;
+    callback edited(string);
+    callback accepted();
+    height: 42px;
+    background: Theme.canvas;
+    border-width: 1px;
+    border-color: input.has-focus ? Theme.ink : Theme.line;
+    border-radius: 9px;
+    forward-focus: input;
+    if root.text == "": Caption {
+        x: input.x; width: input.width;
+        text: root.placeholder;
+    }
+    input := TextInput {
+        x: 12px; width: parent.width - 24px;
+        accessible-label: root.placeholder;
+        color: root.enabled ? Theme.ink : Theme.subtle;
+        selection-background-color: Theme.ink;
+        selection-foreground-color: Theme.canvas;
+        vertical-alignment: center;
+        single-line: true;
+        enabled: root.enabled;
+        edited => { root.edited(self.text); }
+        accepted => { root.accepted(); }
+    }
+}
+
+export component Row {
+    in property <string> label;
+    in property <string> value;
+    height: 25px;
+    HorizontalLayout {
+        spacing: 8px;
+        Caption { text: root.label; width: 60px; }
+        Label { text: root.value; horizontal-stretch: 1; font-weight: 500; }
+    }
+}
+
+export component Rates inherits HorizontalLayout {
+    in property <string> upload;
+    in property <string> download;
+    spacing: 12px;
+    height: 48px;
+    for rate in [{label: "↑ 上行", value: root.upload}, {label: "↓ 下行", value: root.download}]: VerticalLayout {
+        spacing: 2px;
+        horizontal-stretch: 1;
+        Caption { text: rate.label; }
+        Label { text: rate.value; font-size: 13px; font-weight: 600; }
+    }
+}

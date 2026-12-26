@@ -705,6 +705,7 @@ pub async fn remove_admin(
 ) -> ApiResult<StatusCode> {
     let id = scoped.workspace.id;
     console.store().remove_admin(id, user)?;
+    console.hub.recheck_controllers();
     console.audit(&scoped.actor, Some(id), "remove_admin", &user.to_string());
     Ok(StatusCode::NO_CONTENT)
 }

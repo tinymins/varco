@@ -529,18 +529,6 @@ impl Store {
             .map(Some)
     }
 
-    pub fn controller_key(&self, ticket: &TicketId) -> rusqlite::Result<Option<String>> {
-        self.lock()
-            .db
-            .query_row(
-                "SELECT private_key FROM managed_keys JOIN managed_tickets USING(code_id)
-             WHERE controller_ticket = ?1",
-                [ticket],
-                |row| row.get(0),
-            )
-            .optional()
-    }
-
     /// Creates or reuses the persistent short ticket bound to a Code (and optional SSH
     /// public key / server address override). Lives until the Code itself is deleted.
     pub fn ensure_assist_ticket(

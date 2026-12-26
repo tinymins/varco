@@ -5,8 +5,8 @@ use crate::credential::wss_authority;
 use crate::server::hub::NetworkStats;
 use crate::server::store::{
     is_host_port, parse_cidr, unix_now, AuditEntry, Ban, ChangeError, Page, Role, TokenInfo,
-    UserId, UserOverview, Workspace, WorkspaceId, SETTING_HISTORY_DAYS, SETTING_PUBLIC_ADDR,
-    SETTING_PUBLIC_IP, SETTING_RELAY_LISTEN,
+    UserId, UserOverview, Workspace, WorkspaceId, SETTING_CONSOLE_URL, SETTING_HISTORY_DAYS,
+    SETTING_PUBLIC_ADDR, SETTING_PUBLIC_IP, SETTING_RELAY_LISTEN,
 };
 use axum::extract::{Path, Query, State};
 use axum::http::header::{CONTENT_TYPE, HOST};
@@ -34,6 +34,7 @@ pub async fn healthz(State(console): State<Arc<Console>>) -> Json<Health> {
 
 #[derive(Serialize)]
 pub struct Settings {
+    console_url: Option<String>,
     public_addr: Option<String>,
     /// Empty means the address is looked up each time a Code is copied.
     public_ip: Option<String>,
@@ -66,6 +67,7 @@ pub async fn settings(
 ) -> ApiResult<Json<Settings>> {
     let store = console.store();
     Ok(Json(Settings {
+        console_url: store.setting(SETTING_CONSOLE_URL)?,
         public_addr: store.setting(SETTING_PUBLIC_ADDR)?,
         public_ip: store.setting(SETTING_PUBLIC_IP)?,
         relay_listen: store.setting(SETTING_RELAY_LISTEN)?,
@@ -78,6 +80,7 @@ pub async fn settings(
 
 #[derive(Deserialize)]
 pub struct SettingsChange {
+    console_url: Option<String>,
     public_addr: Option<String>,
     public_ip: Option<String>,
     relay_listen: Option<String>,
@@ -90,6 +93,14 @@ pub async fn update_settings(
     Json(body): Json<SettingsChange>,
 ) -> ApiResult<StatusCode> {
     let store = console.store();
+    let console_url = body.console_url.as_deref().map(str::trim);
+    if console_url
+        .is_some_and(|s| !s.is_empty() && !crate::server::store::devices::valid_console_url(s))
+    {
+        return Err(ApiError::bad_request(
+            "控制台地址请填写 HTTPS 网址，只有本机可使用 HTTP",
+        ));
+    }
     let public_addr = body.public_addr.as_deref().map(str::trim);
     if public_addr.is_some_and(|addr| !is_host_port(addr) && wss_authority(addr).is_none()) {
         return Err(ApiError::bad_request(
@@ -113,6 +124,9 @@ pub async fn update_settings(
             .await
             .map_err(|detail| ApiError::bad_request(format!("无法监听 {listen}：{detail:#}")))?;
         store.set_setting(SETTING_RELAY_LISTEN, listen)?;
+    }
+    if let Some(url) = console_url {
+        store.set_setting(SETTING_CONSOLE_URL, url.trim_end_matches('/'))?;
     }
     if let Some(addr) = public_addr {
         store.set_setting(SETTING_PUBLIC_ADDR, addr)?;
@@ -270,6 +284,7 @@ pub async fn delete_user(
     Path(user): Path<UserId>,
 ) -> ApiResult<StatusCode> {
     console.store().delete_user(user)?;
+    console.hub.recheck_controllers();
     console.audit(&actor, None, "delete_user", &user.to_string());
     Ok(StatusCode::NO_CONTENT)
 }

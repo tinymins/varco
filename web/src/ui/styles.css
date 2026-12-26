@@ -1,0 +1,473 @@
+/*
+ * Apple Human Interface Guidelines (2025–2026) Web Implementation
+ * Grounded in HIG: design-principles, liquid-glass, sidebars, managing-accounts,
+ * lists-and-tables, sheets, alerts, popovers, typography, and color.
+ */
+
+:root {
+  color-scheme: light dark;
+  --font-sans:
+    -apple-system, BlinkMacSystemFont, "SF Pro Display", "SF Pro Text",
+    "PingFang SC", "Hiragino Sans GB", "HarmonyOS Sans SC", "Microsoft YaHei",
+    system-ui, sans-serif;
+  --font-mono:
+    "SF Mono", ui-monospace, "SFMono-Regular", Menlo, Monaco, Consolas,
+    monospace;
+
+  /* Layer 1: Content Layer (Opaque System & Grouped Surfaces — Light) */
+  --bg-grouped-primary: #f5f5f7;
+  --bg-grouped-secondary: #ffffff;
+  --bg-grouped-tertiary: #f2f2f7;
+
+  --fill-primary: rgba(120, 120, 128, 0.2);
+  --fill-secondary: rgba(120, 120, 128, 0.16);
+  --fill-tertiary: rgba(118, 118, 128, 0.12);
+  --fill-quaternary: rgba(116, 116, 128, 0.08);
+  --segment-thumb: #ffffff;
+
+  /* Layer 2: Functional Layer (Liquid Glass Chrome, Sidebar, Popover, Sheet, Alert) */
+  --glass-chrome: rgba(251, 251, 253, 0.74);
+  --glass-sidebar: rgba(242, 242, 247, 0.84);
+  --glass-popover: rgba(252, 252, 254, 0.82);
+  --glass-sheet: rgba(244, 244, 248, 0.94);
+  --sheet-card-bg: #ffffff;
+  --glass-alert: rgba(250, 250, 252, 0.86);
+  --glass-filter: blur(28px) saturate(1.6);
+  --glass-border: rgba(255, 255, 255, 0.6);
+
+  /* Labels & Separators (iOS/macOS Dynamic Semantic Colors) */
+  --label-primary: #1d1d1f;
+  --label-secondary: rgba(60, 60, 67, 0.68);
+  --label-tertiary: rgba(60, 60, 67, 0.46);
+  --separator: rgba(60, 60, 67, 0.13);
+  --separator-strong: rgba(60, 60, 67, 0.24);
+
+  /* Default Accent: Apple Blue (#0071e3 light / #0a84ff dark) */
+  --accent: #0071e3;
+  --accent-hover: #0064cc;
+  --accent-contrast: #ffffff;
+  --accent-soft: rgba(0, 113, 227, 0.1);
+  --accent-ring: rgba(0, 113, 227, 0.26);
+  --ambient-wash: rgba(0, 113, 227, 0.055);
+
+  --positive: #1d8348;
+  --positive-soft: rgba(29, 131, 72, 0.11);
+  --warning: #b45309;
+  --warning-soft: rgba(217, 119, 6, 0.11);
+  --destructive: #d92638;
+  --destructive-hover: #be1e2e;
+  --destructive-soft: rgba(217, 38, 56, 0.1);
+
+  --shadow-grouped:
+    0 1px 2px rgba(0, 0, 0, 0.03), 0 0 0 0.5px rgba(0, 0, 0, 0.05);
+  --shadow-sheet-card:
+    0 1px 2px rgba(0, 0, 0, 0.04), 0 0 0 0.5px rgba(60, 60, 67, 0.12);
+  --shadow-segment:
+    0 1px 3px rgba(0, 0, 0, 0.12), 0 0 0 0.5px rgba(0, 0, 0, 0.04);
+  --shadow-popover:
+    0 16px 40px rgba(0, 0, 0, 0.14), 0 2px 8px rgba(0, 0, 0, 0.06),
+    0 0 0 0.5px rgba(0, 0, 0, 0.08);
+  --shadow-modal: 0 24px 64px rgba(0, 0, 0, 0.22);
+
+  --ease-apple: cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+/* Explicit Dark Mode */
+:root[data-theme="dark"],
+:root.dark {
+  color-scheme: dark;
+  --bg-grouped-primary: #121214;
+  --bg-grouped-secondary: #1c1c1e;
+  --bg-grouped-tertiary: #2c2c2e;
+
+  --fill-primary: rgba(120, 120, 128, 0.36);
+  --fill-secondary: rgba(120, 120, 128, 0.32);
+  --fill-tertiary: rgba(118, 118, 128, 0.24);
+  --fill-quaternary: rgba(118, 118, 128, 0.16);
+  --segment-thumb: #3a3a3c;
+
+  --glass-chrome: rgba(20, 20, 22, 0.74);
+  --glass-sidebar: rgba(24, 24, 26, 0.86);
+  --glass-popover: rgba(34, 34, 38, 0.82);
+  --glass-sheet: rgba(26, 26, 29, 0.92);
+  --sheet-card-bg: #242427;
+  --glass-alert: rgba(38, 38, 42, 0.86);
+  --glass-border: rgba(255, 255, 255, 0.1);
+
+  --label-primary: #f5f5f7;
+  --label-secondary: rgba(235, 235, 245, 0.62);
+  --label-tertiary: rgba(235, 235, 245, 0.42);
+  --separator: rgba(235, 235, 245, 0.11);
+  --separator-strong: rgba(235, 235, 245, 0.22);
+
+  --accent: #0a84ff;
+  --accent-hover: #2997ff;
+  --accent-contrast: #ffffff;
+  --accent-soft: rgba(10, 132, 255, 0.17);
+  --accent-ring: rgba(10, 132, 255, 0.34);
+  --ambient-wash: rgba(10, 132, 255, 0.09);
+
+  --positive: #30d158;
+  --positive-soft: rgba(48, 209, 88, 0.16);
+  --warning: #ff9f0a;
+  --warning-soft: rgba(255, 159, 10, 0.16);
+  --destructive: #ff453a;
+  --destructive-hover: #ff5d53;
+  --destructive-soft: rgba(255, 69, 58, 0.16);
+
+  --shadow-grouped: 0 0 0 0.5px rgba(255, 255, 255, 0.08);
+  --shadow-sheet-card: 0 0 0 0.5px rgba(255, 255, 255, 0.09);
+  --shadow-segment:
+    0 1px 3px rgba(0, 0, 0, 0.36), inset 0 0.5px 0 rgba(255, 255, 255, 0.12);
+  --shadow-popover:
+    0 20px 48px rgba(0, 0, 0, 0.56), 0 0 0 0.5px rgba(255, 255, 255, 0.14);
+  --shadow-modal: 0 28px 72px rgba(0, 0, 0, 0.62);
+}
+
+:root[data-theme="light"] {
+  color-scheme: light;
+}
+
+/* HIG Accessibility: Reduce Transparency & Increase Contrast Fallbacks */
+@media (prefers-reduced-transparency: reduce), (prefers-contrast: more) {
+  :root {
+    --glass-chrome: var(--bg-grouped-secondary);
+    --glass-sidebar: var(--bg-grouped-secondary);
+    --glass-popover: var(--bg-grouped-secondary);
+    --glass-sheet: var(--bg-grouped-primary);
+    --glass-alert: var(--bg-grouped-secondary);
+    --glass-filter: none;
+    --separator: var(--separator-strong);
+  }
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html {
+  font-size: 16px;
+  scrollbar-gutter: stable;
+}
+
+html,
+body {
+  margin: 0;
+  min-height: 100%;
+  font-family: var(--font-sans);
+  font-weight: 400;
+  background-color: var(--bg-grouped-primary);
+  color: var(--label-primary);
+  font-synthesis: none;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
+body {
+  font-size: 14px;
+  line-height: 20px;
+}
+
+fieldset {
+  min-width: 0;
+  border: 0;
+  margin: 0;
+  padding: 0;
+}
+
+dialog {
+  margin: auto;
+}
+
+@keyframes popoverIn {
+  from {
+    opacity: 0;
+    transform: scale(0.94) translateY(-6px);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1) translateY(0);
+  }
+}
+
+@keyframes popoverOut {
+  from {
+    opacity: 1;
+    transform: scale(1) translateY(0);
+  }
+  to {
+    opacity: 0;
+    transform: scale(0.95) translateY(-4px);
+  }
+}
+
+.status-tag {
+  display: inline-flex;
+  align-items: center;
+  height: 20px;
+  padding: 0 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  background-color: var(--fill-tertiary);
+  color: var(--label-secondary);
+}
+
+.status-tag.is-positive {
+  background-color: var(--positive-soft);
+  color: var(--positive);
+}
+
+.status-tag.is-warning {
+  background-color: var(--warning-soft);
+  color: var(--warning);
+}
+
+.status-tag.is-danger,
+.status-tag.is-destructive {
+  background-color: var(--destructive-soft);
+  color: var(--destructive);
+}
+
+.status-tag.is-accent {
+  background-color: var(--accent-soft);
+  color: var(--accent);
+}
+
+@keyframes sheetBackdropIn {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+@keyframes sheetBackdropOut {
+  from {
+    opacity: 1;
+  }
+  to {
+    opacity: 0;
+  }
+}
+
+@keyframes sheetPresent {
+  from {
+    opacity: 0;
+    transform: translateY(12px) scale(0.94);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes sheetDismiss {
+  from {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+  to {
+    opacity: 0;
+    transform: translateY(8px) scale(0.96);
+  }
+}
+
+.apple-banner {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 12px 14px;
+  border-radius: 12px;
+  background-color: var(--bg-grouped-tertiary);
+  font-size: 14px;
+  line-height: 20px;
+  color: var(--label-primary);
+}
+
+.apple-banner.is-busy {
+  align-items: center;
+  color: var(--label-secondary);
+}
+
+.apple-banner.is-notice {
+  background-color: var(--positive-soft);
+  color: var(--positive);
+}
+
+.apple-banner.is-info {
+  background-color: var(--accent-soft);
+  color: var(--accent);
+}
+
+.apple-banner.is-warning {
+  background-color: var(--warning-soft);
+  color: var(--warning);
+}
+
+.apple-banner.is-error {
+  background-color: var(--destructive-soft);
+  color: var(--destructive);
+}
+
+.spinner {
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  border: 2px solid var(--separator-strong);
+  border-top-color: currentColor;
+  animation: spin 720ms linear infinite;
+  flex-shrink: 0;
+}
+
+.spinner.is-lg {
+  width: 28px;
+  height: 28px;
+  color: var(--label-secondary);
+}
+
+.spin-anim {
+  animation: spin 720ms linear infinite;
+}
+
+@keyframes spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.sheet-segmented {
+  position: relative;
+  display: grid;
+  grid-template-columns: repeat(var(--seg-count, 2), minmax(0, 1fr));
+  padding: 2px;
+  border-radius: 10px;
+  background-color: var(--fill-tertiary);
+}
+
+.sheet-segmented.is-inline {
+  display: inline-grid;
+  grid-template-columns: repeat(var(--seg-count, 2), minmax(max-content, 1fr));
+  max-width: 100%;
+}
+
+.sheet-segmented::before {
+  content: "";
+  position: absolute;
+  top: 2px;
+  bottom: 2px;
+  left: 2px;
+  width: calc((100% - 4px) / var(--seg-count, 2));
+  border-radius: 8px;
+  background-color: var(--segment-thumb);
+  box-shadow: var(--shadow-segment);
+  transform: translateX(calc(var(--seg-index, 0) * 100%));
+  transition: transform 220ms var(--ease-apple);
+  pointer-events: none;
+}
+
+.sheet-seg-btn {
+  position: relative;
+  z-index: 1;
+  height: 32px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--label-secondary);
+  font: inherit;
+  font-size: 13px;
+  line-height: 20px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: color 160ms var(--ease-apple);
+}
+
+.sheet-seg-btn.is-active {
+  color: var(--label-primary);
+  font-weight: 600;
+}
+
+.sheet-seg-btn:focus-visible {
+  outline: none;
+  box-shadow: 0 0 0 2px var(--accent-ring);
+}
+
+.ui-top-popover {
+  position: fixed;
+  inset: auto;
+  margin: 0;
+  padding: 0;
+  border-radius: 12px;
+  border: 0.5px solid var(--glass-border);
+  background-color: var(--glass-popover);
+  backdrop-filter: var(--glass-filter);
+  box-shadow: var(--shadow-popover);
+  color: var(--label-primary);
+  font-family: var(--font-sans);
+  font-weight: 400;
+  text-align: start;
+  white-space: normal;
+}
+
+.ui-top-popover[data-state="open"] {
+  animation: popoverIn 180ms var(--ease-apple) backwards;
+}
+
+.ui-top-popover[data-state="closing"] {
+  animation: popoverOut 140ms cubic-bezier(0.32, 0, 0.67, 0) both;
+}
+
+.ui-modal {
+  border: 0;
+  padding: 0;
+  margin: auto;
+  background: transparent;
+  color: var(--label-primary);
+  font-family: var(--font-sans);
+  font-weight: 400;
+  text-align: start;
+  white-space: normal;
+  max-width: calc(100vw - 24px);
+  max-height: none;
+  overflow: visible;
+  border-radius: 18px;
+}
+
+.ui-modal::backdrop {
+  background-color: rgba(0, 0, 0, 0.42);
+}
+
+.ui-modal[open][data-state="open"]::backdrop {
+  animation: sheetBackdropIn 220ms var(--ease-apple) both;
+}
+
+.ui-modal[open][data-state="closing"]::backdrop {
+  animation: sheetBackdropOut 180ms cubic-bezier(0.32, 0, 0.67, 0) both;
+}
+
+.ui-modal-surface {
+  display: flex;
+  flex-direction: column;
+  max-height: min(88dvh, 840px);
+  border-radius: 18px;
+  background-color: var(--glass-sheet);
+  backdrop-filter: var(--glass-filter);
+  box-shadow: var(--shadow-modal);
+  border: 0.5px solid var(--glass-border);
+  overflow: hidden;
+}
+
+.ui-modal-surface:focus {
+  outline: none;
+}
+
+.ui-modal[open][data-state="open"] .ui-modal-surface {
+  animation: sheetPresent 240ms var(--ease-apple) backwards;
+}
+
+.ui-modal[open][data-state="closing"] .ui-modal-surface {
+  animation: sheetDismiss 170ms cubic-bezier(0.32, 0, 0.67, 0) both;
+}

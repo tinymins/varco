@@ -1,17 +1,10 @@
-import { Button, CheckBox, LineEdit, AboutSlint, ScrollView, Switch } from "std-widgets.slint";
+import { AboutSlint, Palette, ScrollView } from "std-widgets.slint";
+import { Theme, Label, Caption, Heading, Panel, Action, AppearancePicker, Field, Toggle, Row, Rates } from "controls.slint";
+import { Appearance } from "controls.slint";
+export { Appearance }
 import "../assets/fonts/NotoSansSC-Subset.otf";
 
 export struct MemberRow { hostname: string, ip: string, is-self: bool, route: string }
-
-component Row {
-    in property <string> label;
-    in property <string> value;
-    HorizontalLayout {
-        spacing: 12px;
-        Text { text: root.label; width: 56px; color: #666; }
-        Text { text: root.value; horizontal-stretch: 1; overflow: elide; }
-    }
-}
 
 /// Keeps the program reachable while its window is hidden.
 export component Tray inherits SystemTrayIcon {
@@ -35,19 +28,29 @@ export component Tray inherits SystemTrayIcon {
 export component App inherits Window {
     title: root.assist-mode ? "varco · 远程协助" : "varco";
     icon: @image-url("../assets/icon/varco.png");
-    preferred-width: 440px;
-    min-width: 340px;
-    preferred-height: root.assist-mode ? 300px : 640px;
-    min-height: 300px;
+    out property <length> initial-width: root.assist-mode ? 400px : 486px;
+    out property <length> initial-height: root.assist-mode ? 456px : 640px;
+    preferred-width: root.initial-width;
+    preferred-height: root.initial-height;
+    min-width: 360px;
+    min-height: root.assist-mode ? 456px : 520px;
     default-font-family: "Noto Sans SC";
     default-font-size: 14px;
-    background: #fafafa;
+    background: Theme.canvas;
+
+    in property <string> version;
+    in-out property <Appearance> appearance;
+    callback remember-appearance(Appearance);
+    changed appearance => {
+        Palette.color-scheme = root.appearance == Appearance.dark ? ColorScheme.dark
+            : root.appearance == Appearance.light ? ColorScheme.light : ColorScheme.unknown;
+    }
 
     // Flipping this repaints the whole window. Slint otherwise redraws only what it
     // knows has changed, which is nothing when the OS is the one that lost the pixels.
     in-out property <bool> repaint-phase;
     Rectangle {
-        background: root.repaint-phase ? #fafafb : #fafafa;
+        background: root.repaint-phase ? (Theme.dark ? #111113 : #f6f6f8) : Theme.canvas;
     }
 
     // Which screen: false is the code entry, true is the joined network.
@@ -184,292 +187,327 @@ export component App inherits Window {
             + "\n" + root.ssh-command;
     }
 
-    // ---- Quick Support ----
-    if root.auth-url != "": VerticalLayout {
-        padding: 16px; spacing: 8px; alignment: center;
-        Text {
-            text: root.busy ? "需要设备授权" : root.assist-error-title;
-            horizontal-alignment: center; font-size: 20px; font-weight: 600;
-        }
-        Row { label: "项目"; value: root.auth-project; }
-        Row { label: "电脑名称"; value: root.auth-hostname; }
+    VerticalLayout {
+        x: (root.width - self.width) / 2;
+        width: min(root.width, 640px);
+        height: root.height;
         HorizontalLayout {
-            Row { label: "设备 ID"; value: root.auth-device-label; }
-            Button {
-                text: root.copied-member == root.auth-device-id ? "已复制" : "复制";
-                clicked => { root.copy-device-id(); }
+            padding-left: 20px; padding-right: 20px;
+            height: 68px;
+            spacing: 9px;
+            Rectangle {
+                width: 29px;
+                Image { source: @image-url("../assets/icon/varco.png"); width: 29px; height: 29px; }
             }
-        }
-        if root.busy: Text {
-            text: "确认码  " + root.auth-code + "   ·   " + root.auth-countdown;
-            horizontal-alignment: center; font-size: 16px;
-        }
-        if root.busy && root.error-text != "": Text {
-            text: root.error-text; color: #b42318; wrap: word-wrap;
-        }
-        Button {
-            primary: true;
-            text: root.busy ? "前往浏览器授权" : "重新申请授权";
-            clicked => { if root.busy { root.authorize-device(); } else { root.retry-assist(); } }
-        }
-        Button { text: "退出"; clicked => { root.finish-assist(); } }
-    }
-
-    if root.assist-mode && root.auth-url == "": VerticalLayout {
-        padding: 28px;
-        spacing: 12px;
-        alignment: center;
-        Text {
-            text: root.joined ? "● " + root.status-text : root.busy ? "连接中…" : root.assist-error-title;
-            color: root.joined ? root.status-color : root.busy ? #b54708 : #b42318;
-            horizontal-alignment: center;
-            font-size: 20px;
-            font-weight: 600;
-        }
-        if root.joined && root.assist-ready: VerticalLayout {
-            spacing: 8px;
-            if root.assist-member.ip != "": VerticalLayout {
-                spacing: 8px;
-                Row { label: "电脑名称"; value: root.assist-member.hostname; }
-                Row { label: "本机 IP"; value: root.assist-member.ip; }
-                Button {
-                    text: root.copied-member == root.assist-member.ip ? "已复制" : "复制";
-                    clicked => { root.request-member-copy(root.assist-member); }
+            Label { text: "varco"; font-weight: 700; font-size: 19px; horizontal-stretch: 1; }
+            if !root.assist-mode && !root.show-about: Rectangle {
+                width: 56px;
+                Action {
+                    text: "关于"; compact: true; quiet: true;
+                    activated => { root.show-about = true; }
                 }
             }
-            Text { text: "↑ " + root.upload; horizontal-alignment: center; font-size: 16px; }
-            Text { text: "↓ " + root.download; horizontal-alignment: center; font-size: 16px; }
-        }
-        if root.busy || (root.joined && !root.assist-ready): Button {
-            text: "取消";
-            clicked => { root.cancel-assist(); }
-        }
-        if !root.busy && !root.joined: VerticalLayout {
-            spacing: 12px;
-            if root.assist-can-retry: Button {
-                text: "重新连接";
-                primary: true;
-                clicked => { root.retry-assist(); }
-            }
-            Button {
-                text: "退出";
-                clicked => { root.finish-assist(); }
-            }
-            TouchArea {
-                height: 24px;
-                clicked => { root.switch-to-manual(); }
-                Text { text: "手动输入协助码 →"; color: #888; font-size: 12px; }
+            Rectangle {
+                width: 104px;
+                AppearancePicker {
+                    mode: root.appearance;
+                    choose(mode) => {
+                        root.appearance = mode;
+                        root.remember-appearance(mode);
+                    }
+                }
             }
         }
-    }
 
-    // ---- Manual Mesh Entry View ----
-    if !root.assist-mode && !root.joined && !root.show-about && !root.show-compose: VerticalLayout {
-        padding: 24px;
-        spacing: 12px;
-        alignment: center;
-        Text { text: "加入组网"; font-size: 20px; font-weight: 600; }
-        Text { text: "请粘贴收到的 Code"; color: #666; }
-        code-input := LineEdit {
-            placeholder-text: "varco://…";
-            enabled: !root.busy;
-            text <=> root.code;
-            edited(value) => { root.code-edited(value); }
-            accepted => { root.confirm(root.code); }
-        }
-        CheckBox {
-            text: "仅 SSH，不创建网卡";
-            enabled: !root.busy;
-            checked <=> root.ssh-only;
-        }
-        Button {
-            text: root.busy ? "连接中…" : "确认";
-            primary: true;
-            enabled: !root.busy && root.code != "";
-            clicked => { root.confirm(root.code); }
-        }
-        if root.error-text != "": Text {
-            text: "✗ " + root.error-text;
-            color: #b42318;
-            wrap: word-wrap;
-        }
-        if !root.busy: TouchArea {
-            height: 24px;
-            clicked => {
-                root.show-compose = true;
-                root.compose-opened();
-            }
-            Text { text: "生成远程协助 Code →"; color: #888; font-size: 12px; }
-        }
-    }
-
-    if root.show-compose && !root.show-about: VerticalLayout {
-        padding: 24px;
-        spacing: 10px;
-        alignment: center;
-        Text { text: "生成远程协助 Code"; font-size: 20px; font-weight: 600; }
-        Text { text: "服务端 Code"; color: #666; }
-        LineEdit {
-            placeholder-text: "varco://…";
-            text <=> root.compose-code;
-            edited => { root.compose-edited(); }
-        }
-        Text { text: "你的 SSH 公钥"; color: #666; }
-        LineEdit {
-            placeholder-text: "ssh-ed25519 AAAA…";
-            text <=> root.compose-key;
-            edited => { root.compose-edited(); }
-        }
-        if root.compose-error != "": Text {
-            text: "✗ " + root.compose-error;
-            color: #b42318;
-            wrap: word-wrap;
-        }
-        if root.compose-info != "": Text {
-            text: root.compose-info;
-            color: #666;
-            font-size: 12px;
-            wrap: word-wrap;
-        }
-        Button {
-            text: root.copied ? "已复制" : "复制联合 Code";
-            primary: true;
-            enabled: root.compose-result != "";
-            clicked => {
-                compose-clipboard.select-all();
-                compose-clipboard.copy();
-                root.copied = true;
-            }
-        }
-        Text {
-            text: "发给对方或打包进客户端后，打开即可建立一对一诊断连接。";
-            color: #666;
-            font-size: 12px;
-            wrap: word-wrap;
-        }
-        Button { text: "返回"; clicked => { root.show-compose = false; } }
-    }
-
-    if !root.assist-mode && root.joined && !root.show-about && !root.show-compose: VerticalLayout {
-        padding: 20px;
-        // Leaves the top right corner to the About link, however long the status gets.
-        padding-top: 30px;
-        spacing: 8px;
-        Text { text: "● " + root.status-text; color: root.status-color; font-size: 16px; font-weight: 600; wrap: word-wrap; }
-        if root.ssh-only: Text { text: "仅 SSH 模式：这台电脑不能访问其他成员"; color: #666; font-size: 12px; wrap: word-wrap; }
-        ScrollView {
+        Rectangle {
             vertical-stretch: 1;
-            min-height: 120px;
-            VerticalLayout {
-                alignment: start;
-                spacing: 8px;
-                padding-right: 12px;
-                Row { label: "网络"; value: root.network; }
-                HorizontalLayout {
-                    spacing: 12px;
-                    Text { text: "本机IP"; width: 56px; color: #666; vertical-alignment: center; }
-                    Text { text: root.ip; font-weight: 600; vertical-alignment: center; }
-                    Button {
-                        text: root.copied ? "已复制" : "复制";
-                        clicked => {
-                            root.cancel-member-copy();
-                            clipboard.select-all();
-                            clipboard.copy();
-                            root.copied = true;
-                        }
-                    }
-                    Rectangle { horizontal-stretch: 1; }
+            if root.auth-url != "": VerticalLayout {
+                padding-left: 22px; padding-right: 22px;
+                padding-bottom: 18px;
+                spacing: 10px; alignment: center;
+                Heading { text: root.busy ? "授权此设备" : root.assist-error-title; }
+                if root.busy: Caption {
+                    text: "请在浏览器核对确认码"; horizontal-alignment: center;
                 }
-                Row { label: "网段"; value: root.cidr; }
-                Row { label: "中继延迟"; value: root.latency; }
-                Row { label: "上行"; value: root.upload; }
-                Row { label: "下行"; value: root.download; }
-                Text { text: "在线成员"; color: #666; }
-                for member in root.members: HorizontalLayout {
-                    spacing: 8px;
-                    Text { text: member.is-self ? "本机" : ""; width: 40px; color: #666; vertical-alignment: center; }
+                Panel {
                     VerticalLayout {
-                        Text { text: member.ip; vertical-alignment: center; }
-                        if member.route != "": Text { text: member.route; color: #666; font-size: 12px; }
-                    }
-                    Text { text: member.hostname; horizontal-stretch: 1; overflow: elide; vertical-alignment: center; }
-                    Button {
-                        text: root.copied-member == member.ip ? "已复制" : "复制";
-                        clicked => { root.request-member-copy(member); }
-                    }
-                }
-
-                Rectangle { height: 1px; background: #e2e2e2; }
-
-                HorizontalLayout {
-                    spacing: 8px;
-                    Text { text: "SSH 服务器"; font-weight: 600; vertical-alignment: center; horizontal-stretch: 1; }
-                    Switch {
-                        checked <=> root.ssh-on;
-                        // Turning off is always possible.
-                        enabled: root.ssh-on || root.ssh-key-valid;
-                        toggled => { root.ssh-toggled(self.checked); }
-                    }
-                }
-                if !root.ssh-on: LineEdit {
-                    placeholder-text: "粘贴公钥，例如 ssh-ed25519 AAAA…";
-                    text <=> root.ssh-pubkey;
-                    edited(value) => { root.ssh-pubkey-edited(value); }
-                }
-                if !root.ssh-on && root.ssh-key-error != "": Text {
-                    text: root.ssh-key-error;
-                    color: #b42318;
-                    font-size: 12px;
-                    wrap: word-wrap;
-                }
-                if !root.ssh-on: Text {
-                    text: "开启后可使用对应私钥通过内置 SSH 连接调试。";
-                    color: #666;
-                    font-size: 12px;
-                    wrap: word-wrap;
-                }
-                if root.ssh-on: Text {
-                    text: root.ssh-status;
-                    color: root.ssh-status-color;
-                    wrap: word-wrap;
-                }
-                if root.ssh-on && root.ssh-command != "": HorizontalLayout {
-                    spacing: 8px;
-                    Text { text: root.ssh-command; font-size: 12px; vertical-alignment: center; horizontal-stretch: 1; overflow: elide; }
-                    Button {
-                        text: "复制";
-                        clicked => {
-                            root.cancel-member-copy();
-                            ssh-clipboard.select-all();
-                            ssh-clipboard.copy();
+                        spacing: 5px; padding: 16px;
+                        if root.busy: HorizontalLayout {
+                            height: 38px;
+                            Label { text: root.auth-code; font-size: 26px; font-weight: 700; letter-spacing: 3px; horizontal-stretch: 1; }
+                            Caption { text: root.auth-countdown; width: 52px; horizontal-alignment: right; }
+                        }
+                        if root.busy: Rectangle { height: 1px; background: Theme.line; }
+                        Row { label: "工作区"; value: root.auth-project; }
+                        Row { label: "电脑名称"; value: root.auth-hostname; }
+                        HorizontalLayout {
+                            Row { label: "设备 ID"; value: root.auth-device-label; horizontal-stretch: 1; }
+                            Action {
+                                width: 60px; compact: true;
+                                text: root.copied-member != "" && root.copied-member == root.auth-device-id ? "已复制" : "复制";
+                                activated => { root.copy-device-id(); }
+                            }
                         }
                     }
                 }
-                if root.ssh-on && root.ssh-fingerprint != "": Text {
-                    text: "主机指纹 " + root.ssh-fingerprint;
-                    color: #666;
-                    font-size: 11px;
-                    wrap: char-wrap;
+                if root.busy && root.error-text != "": Caption {
+                    text: root.error-text; color: Theme.warning; wrap: word-wrap;
+                }
+                Action {
+                    primary: true;
+                    text: root.busy ? "前往浏览器授权" : "重新申请授权";
+                    activated => { if root.busy { root.authorize-device(); } else { root.retry-assist(); } }
+                }
+                Action { text: "退出"; compact: true; quiet: true; activated => { root.finish-assist(); } }
+            }
+
+            if root.assist-mode && root.auth-url == "": VerticalLayout {
+                padding-left: 24px; padding-right: 24px;
+                padding-bottom: 28px;
+                spacing: 14px;
+                alignment: center;
+                Image { source: @image-url("network.svg"); colorize: Theme.ink; height: 62px; image-fit: contain; }
+                Heading {
+                    text: root.joined ? root.status-text : root.busy ? "连接中…" : root.assist-error-title;
+                    color: root.joined || root.busy ? Theme.ink : Theme.warning;
+                }
+                if root.joined && root.assist-ready: Panel {
+                    VerticalLayout {
+                        padding: 18px; spacing: 8px;
+                        if root.assist-member.ip != "": VerticalLayout {
+                            spacing: 6px;
+                            Row { label: "电脑名称"; value: root.assist-member.hostname; }
+                            HorizontalLayout {
+                                Row { label: "本机 IP"; value: root.assist-member.ip; horizontal-stretch: 1; }
+                                Action {
+                                    width: 60px; compact: true;
+                                    text: root.copied-member == root.assist-member.ip ? "已复制" : "复制";
+                                    activated => { root.request-member-copy(root.assist-member); }
+                                }
+                            }
+                            Rectangle { height: 1px; background: Theme.line; }
+                        }
+                        Rates { upload: root.upload; download: root.download; }
+                    }
+                }
+                if root.busy || (root.joined && !root.assist-ready): Action {
+                    text: "取消"; activated => { root.cancel-assist(); }
+                }
+                if !root.busy && !root.joined: VerticalLayout {
+                    spacing: 10px;
+                    if root.assist-can-retry: Action {
+                        text: "重新连接"; primary: true;
+                        activated => { root.retry-assist(); }
+                    }
+                    Action { text: "退出"; activated => { root.finish-assist(); } }
+                    Action {
+                        text: "手动输入协助码 →"; compact: true; quiet: true;
+                        activated => { root.switch-to-manual(); }
+                    }
                 }
             }
+
+            if !root.assist-mode && !root.joined && !root.show-about && !root.show-compose: VerticalLayout {
+                padding-left: 26px; padding-right: 26px;
+                padding-bottom: 28px;
+                spacing: 14px; alignment: center;
+                Image {
+                    source: @image-url("network.svg");
+                    height: root.height > 560px ? 74px : 52px;
+                    colorize: Theme.ink; image-fit: contain;
+                }
+                Heading { text: "加入组网"; }
+                Panel {
+                    VerticalLayout {
+                        padding: 20px; spacing: 12px;
+                        Label { text: "连接 Code"; font-weight: 600; }
+                        Field {
+                            placeholder: "粘贴收到的 varco://…";
+                            enabled: !root.busy;
+                            text <=> root.code;
+                            edited(value) => { root.code-edited(value); }
+                            accepted => { if root.code != "" { root.confirm(root.code); } }
+                        }
+                        Toggle {
+                            text: "仅 SSH，不创建网卡";
+                            enabled: !root.busy;
+                            checked <=> root.ssh-only;
+                        }
+                        if root.error-text != "": Caption {
+                            text: root.error-text; color: Theme.warning; wrap: word-wrap;
+                        }
+                        Action {
+                            text: root.busy ? "连接中…" : "连接";
+                            primary: true;
+                            enabled: !root.busy && root.code != "";
+                            activated => { root.confirm(root.code); }
+                        }
+                    }
+                }
+                if !root.busy: Action {
+                    text: "生成远程协助 Code →"; quiet: true;
+                    activated => {
+                        root.show-compose = true;
+                        root.compose-opened();
+                    }
+                }
+            }
+
+            if root.show-compose && !root.show-about: VerticalLayout {
+                padding-left: 22px; padding-right: 22px;
+                spacing: 14px; alignment: center;
+                Heading { text: "生成远程协助 Code"; }
+                Panel {
+                    VerticalLayout {
+                        padding: 18px; spacing: 10px;
+                        Label { text: "服务端 Code"; font-weight: 600; }
+                        Field {
+                            placeholder: "varco://…";
+                            text <=> root.compose-code;
+                            edited => { root.compose-edited(); }
+                        }
+                        Label { text: "你的 SSH 公钥"; font-weight: 600; }
+                        Field {
+                            placeholder: "ssh-ed25519 AAAA…";
+                            text <=> root.compose-key;
+                            edited => { root.compose-edited(); }
+                        }
+                        if root.compose-error != "": Caption {
+                            text: root.compose-error; color: Theme.warning; wrap: word-wrap;
+                        }
+                        if root.compose-info != "": Caption {
+                            text: root.compose-info; wrap: char-wrap; font-size: 12px;
+                        }
+                        Action {
+                            text: root.copied ? "已复制" : "复制联合 Code";
+                            primary: true; enabled: root.compose-result != "";
+                            activated => {
+                                compose-clipboard.select-all();
+                                compose-clipboard.copy();
+                                root.copied = true;
+                            }
+                        }
+                        Caption { text: "对方使用此 Code 后，你可以用对应的私钥连接 SSH。"; wrap: word-wrap; }
+                    }
+                }
+                Action { text: "返回"; quiet: true; activated => { root.show-compose = false; } }
+            }
+
+            if !root.assist-mode && root.joined && !root.show-about && !root.show-compose: VerticalLayout {
+                padding-left: 18px; padding-right: 18px; padding-bottom: 16px;
+                spacing: 10px;
+                HorizontalLayout {
+                    spacing: 10px; padding-right: 10px;
+                    Label { text: root.status-text; font-size: 18px; font-weight: 600; wrap: word-wrap; horizontal-stretch: 1; }
+                    Action { text: "断开连接"; compact: true; width: 88px; activated => { root.disconnect(); } }
+                }
+                if root.ssh-only: Caption { text: "仅 SSH 模式下，这台电脑不能访问其他成员。"; wrap: word-wrap; }
+                ScrollView {
+                    vertical-stretch: 1;
+                    min-height: 120px;
+                    VerticalLayout {
+                        alignment: start; spacing: 10px; padding-right: 10px;
+                        Panel {
+                            VerticalLayout {
+                                padding: 14px; spacing: 5px;
+                                HorizontalLayout {
+                                    spacing: 8px;
+                                    Label { text: root.network; font-weight: 600; horizontal-stretch: 1; }
+                                    Caption { text: "中继延迟  " + root.latency; width: 132px; horizontal-alignment: right; }
+                                }
+                                HorizontalLayout {
+                                    Label { text: root.ip; font-size: 22px; font-weight: 700; horizontal-stretch: 1; }
+                                    Action {
+                                        text: root.copied ? "已复制" : "复制"; compact: true; width: 60px;
+                                        activated => {
+                                            root.cancel-member-copy();
+                                            clipboard.select-all();
+                                            clipboard.copy();
+                                            root.copied = true;
+                                        }
+                                    }
+                                }
+                                Caption { text: "网段  " + root.cidr; }
+                                Rectangle { height: 1px; background: Theme.line; }
+                                Rates { upload: root.upload; download: root.download; }
+                            }
+                        }
+                        Label { text: "在线成员  " + root.members.length; font-weight: 600; height: 24px; }
+                        if root.members.length > 0: Panel {
+                            VerticalLayout {
+                                padding-left: 16px; padding-right: 16px;
+                                for member[index] in root.members: VerticalLayout {
+                                    if index > 0: Rectangle { height: 1px; background: Theme.line; }
+                                    HorizontalLayout {
+                                        padding-top: 10px; padding-bottom: 10px; spacing: 8px;
+                                        VerticalLayout {
+                                            horizontal-stretch: 1; spacing: 3px;
+                                            Label { text: (member.is-self ? "本机 · " : "") + member.hostname; font-weight: 600; }
+                                            Caption { text: member.ip + (member.route == "" ? "" : "   ·   " + member.route); wrap: word-wrap; }
+                                        }
+                                        Rectangle {
+                                            width: 60px;
+                                            Action {
+                                                compact: true; text: root.copied-member == member.ip ? "已复制" : "复制";
+                                                activated => { root.request-member-copy(member); }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        Panel {
+                            VerticalLayout {
+                                spacing: 8px; padding: 16px;
+                                Toggle {
+                                    text: "SSH 服务器"; checked <=> root.ssh-on;
+                                    enabled: root.ssh-on || root.ssh-key-valid;
+                                    toggled(value) => { root.ssh-toggled(value); }
+                                }
+                                if !root.ssh-on: Field {
+                                    placeholder: "粘贴公钥，例如 ssh-ed25519 AAAA…";
+                                    text <=> root.ssh-pubkey;
+                                    edited(value) => { root.ssh-pubkey-edited(value); }
+                                }
+                                if !root.ssh-on && root.ssh-key-error != "": Caption {
+                                    text: root.ssh-key-error; color: Theme.warning; wrap: word-wrap;
+                                }
+                                if !root.ssh-on: Caption {
+                                    text: "开启后可使用对应私钥通过内置 SSH 连接调试。"; wrap: word-wrap;
+                                }
+                                if root.ssh-on: Label {
+                                    text: root.ssh-status; wrap: word-wrap;
+                                    color: root.ssh-status-color == #b42318 ? Theme.warning : Theme.ink;
+                                }
+                                if root.ssh-on && root.ssh-command != "": HorizontalLayout {
+                                    spacing: 8px;
+                                    Label { text: root.ssh-command; font-size: 12px; horizontal-stretch: 1; }
+                                    Action {
+                                        text: "复制"; width: 60px; compact: true;
+                                        activated => {
+                                            root.cancel-member-copy();
+                                            ssh-clipboard.select-all();
+                                            ssh-clipboard.copy();
+                                        }
+                                    }
+                                }
+                                if root.ssh-on && root.ssh-fingerprint != "": Caption {
+                                    text: "主机指纹 " + root.ssh-fingerprint;
+                                    font-size: 12px; wrap: char-wrap;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if root.show-about: VerticalLayout {
+                padding: 22px; spacing: 18px; alignment: center;
+                Image { source: @image-url("../assets/icon/varco.png"); height: 64px; image-fit: contain; }
+                Heading { text: "varco " + root.version; }
+                AboutSlint { height: 136px; }
+                Action { text: "返回"; activated => { root.show-about = false; } }
+            }
         }
-        Button { text: "断开"; clicked => { root.disconnect(); } }
-    }
-
-    if root.show-about: VerticalLayout {
-        padding: 20px;
-        spacing: 12px;
-        alignment: center;
-        AboutSlint { }
-        Button { text: "返回"; clicked => { root.show-about = false; } }
-    }
-
-    if !root.assist-mode && !root.show-about: TouchArea {
-        x: root.width - 52px;
-        y: 6px;
-        width: 44px;
-        height: 24px;
-        clicked => { root.show-about = true; }
-        Text { text: "关于"; color: #888; font-size: 12px; }
     }
 }

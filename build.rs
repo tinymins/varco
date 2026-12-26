@@ -40,7 +40,7 @@ fn main() {
         } else {
             (
                 PathBuf::from("ui/app.slint"),
-                config.with_style("fluent-light".into()),
+                config.with_style("fluent".into()),
             )
         };
         slint_build::compile_with_config(entry, config).expect("compiling the UI");

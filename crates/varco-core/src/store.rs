@@ -110,6 +110,16 @@ pub enum RelayRole {
     Assistant,
 }
 
+impl RelayRole {
+    pub fn lease_id(self, client: &str) -> String {
+        match self {
+            Self::Controller => format!("controller:{client}"),
+            Self::Assistant => format!("assistant:{client}"),
+            Self::Peer => client.to_owned(),
+        }
+    }
+}
+
 pub struct TicketGrant {
     pub workspace: WorkspaceId,
     pub code_id: String,
@@ -170,6 +180,12 @@ pub trait RelayStore: Send + Sync + 'static {
 
     fn role(&self, _code_id: &str) -> RelayRole {
         RelayRole::Peer
+    }
+
+    /// Hosts may bind a session to a more specific credential than the
+    /// parent Code used to group members for rotation and revocation.
+    fn member_code<'a>(&self, code_id: &'a str) -> &'a str {
+        code_id
     }
 
     fn connected(

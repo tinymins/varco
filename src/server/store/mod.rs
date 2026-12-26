@@ -3,6 +3,7 @@
 //! parameter, so these rules can be tested without connections or waiting.
 mod accounts;
 mod codes;
+pub(crate) mod devices;
 mod records;
 mod relay;
 #[cfg(test)]
@@ -42,12 +43,54 @@ pub const DEFAULT_HISTORY_DAYS: u64 = 30;
 pub const MIN_PREFIX: u8 = 20;
 pub const MAX_PREFIX: u8 = 30;
 
+pub const SETTING_CONSOLE_URL: &str = "console_url";
 pub const SETTING_PUBLIC_ADDR: &str = "public_addr";
 pub const SETTING_PUBLIC_IP: &str = "public_ip";
 pub const SETTING_RELAY_LISTEN: &str = "relay_listen";
 pub const SETTING_HISTORY_DAYS: &str = "history_days";
 
-const SCHEMA_VERSION: i64 = 4;
+const SCHEMA_VERSION: i64 = 5;
+const MIGRATE_V4_TO_V5: &str = "
+ALTER TABLE managed_tickets ADD COLUMN assistant_secret BLOB;
+CREATE UNIQUE INDEX managed_assistant_secret ON managed_tickets(assistant_secret);
+CREATE TABLE device_requests (
+    id TEXT PRIMARY KEY,
+    ticket BLOB NOT NULL REFERENCES managed_tickets(controller_ticket) ON DELETE CASCADE,
+    device_id TEXT NOT NULL,
+    device_key BLOB NOT NULL,
+    hostname TEXT NOT NULL,
+    platform TEXT NOT NULL,
+    controller_ip TEXT NOT NULL,
+    requested_at INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL,
+    can_remember INTEGER NOT NULL,
+    poll_hash TEXT NOT NULL UNIQUE,
+    confirmation TEXT NOT NULL,
+    denied INTEGER NOT NULL DEFAULT 0,
+    approver INTEGER REFERENCES users ON DELETE CASCADE,
+    granted_at INTEGER,
+    days INTEGER,
+    remember_until INTEGER,
+    activated INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX device_identity ON device_requests(ticket, device_id, device_key);
+CREATE TABLE controller_sessions (
+    id TEXT PRIMARY KEY,
+    request_id TEXT NOT NULL REFERENCES device_requests ON DELETE CASCADE,
+    secret_hash TEXT NOT NULL UNIQUE,
+    client TEXT,
+    lease_until INTEGER NOT NULL
+);
+CREATE INDEX device_session ON controller_sessions(request_id);
+CREATE VIEW authorized_devices AS
+    SELECT r.*, t.code_id, c.workspace_id, u.username
+    FROM device_requests r JOIN users u ON u.id = r.approver
+    JOIN managed_tickets t ON t.controller_ticket = r.ticket
+    JOIN codes c ON c.id = t.code_id
+    WHERE u.is_super OR EXISTS (
+        SELECT 1 FROM memberships m WHERE m.user_id = u.id AND m.workspace_id = c.workspace_id
+    );
+";
 const MIGRATE_V3_TO_V4: &str = "
 CREATE TABLE managed_keys (
     code_id TEXT PRIMARY KEY REFERENCES codes ON DELETE CASCADE,
@@ -325,14 +368,15 @@ impl Store {
         db.busy_timeout(std::time::Duration::from_secs(5))?;
         let version: i64 = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
         match version {
-            0 | 2 | 3 => {
+            0 | 2..=4 => {
                 let base = match version {
                     0 => SCHEMA,
                     2 => MIGRATE_V2_TO_V3,
                     _ => "",
                 };
+                let managed = if version < 4 { MIGRATE_V3_TO_V4 } else { "" };
                 db.execute_batch(&format!(
-                    "BEGIN; {base} {MIGRATE_V3_TO_V4} PRAGMA user_version = {SCHEMA_VERSION}; COMMIT;"
+                    "BEGIN; {base} {managed} {MIGRATE_V4_TO_V5} PRAGMA user_version = {SCHEMA_VERSION}; COMMIT;"
                 ))
                 .with_context(|| format!("initializing tables in {}", path.display()))?;
             }
@@ -516,6 +560,16 @@ impl Store {
         inner
             .db
             .execute("DELETE FROM sessions WHERE expires_at <= ?1", [now as i64])?;
+        inner.db.execute(
+            "DELETE FROM controller_sessions WHERE lease_until <= ?1",
+            [now as i64],
+        )?;
+        inner.db.execute(
+            "DELETE FROM device_requests WHERE expires_at <= ?1
+             AND (activated = 0 OR remember_until IS NULL OR remember_until <= ?1)
+             AND NOT EXISTS (SELECT 1 FROM controller_sessions WHERE request_id = device_requests.id)",
+            [now as i64],
+        )?;
         records::reload_global_ip_bans(&mut inner)
     }
 }

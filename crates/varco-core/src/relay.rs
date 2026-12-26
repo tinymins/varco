@@ -202,11 +202,7 @@ impl<H: RelayStore> Relay<H> {
         let authorized = self.store.authorize(&secret, client).await?;
         let role = self.store.role(&authorized.code_id);
         // Client-chosen IDs cannot replace a session of the other role.
-        let lease_id = match role {
-            RelayRole::Controller => format!("controller:{}", hello.client_id),
-            RelayRole::Assistant => format!("assistant:{}", hello.client_id),
-            RelayRole::Peer => hello.client_id.clone(),
-        };
+        let lease_id = role.lease_id(&hello.client_id);
         let session = self.hub.join_inner(
             authorized.workspace,
             &lease_id,
@@ -216,7 +212,7 @@ impl<H: RelayStore> Relay<H> {
                 Details {
                     peer: Some(client.peer.to_canonical()),
                     device: client.device.map(str::to_owned),
-                    code: Some(authorized.code_id.clone()),
+                    code: Some(self.store.member_code(&authorized.code_id).to_owned()),
                     since: unix_now(),
                 },
                 role,

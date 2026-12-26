@@ -391,6 +391,12 @@ impl Store {
             "DELETE FROM memberships WHERE user_id = ?1 AND workspace_id = ?2",
             params![user, workspace],
         )?;
+        transaction.execute(
+            "DELETE FROM device_requests WHERE approver = ?1 AND ticket IN (
+               SELECT t.controller_ticket FROM managed_tickets t JOIN codes c ON c.id = t.code_id
+               WHERE c.workspace_id = ?2)",
+            params![user, workspace],
+        )?;
         delete_orphans(&transaction)?;
         transaction.commit()?;
         Ok(())

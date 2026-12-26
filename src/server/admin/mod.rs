@@ -2,6 +2,7 @@
 //! provides TLS. Who may do what is decided in one place, the extractors below, so
 //! a handler that takes a [`Scoped`] cannot reach another workspace.
 mod account;
+mod devices;
 mod downloads;
 mod system;
 #[cfg(test)]
@@ -428,6 +429,21 @@ impl FromRequestParts<Arc<Console>> for Scoped {
     }
 }
 
+/// Device approval requires a signed-in member, even for super administrators.
+pub struct ScopedPerson(pub Scoped, pub UserId);
+
+impl FromRequestParts<Arc<Console>> for ScopedPerson {
+    type Rejection = ApiError;
+    async fn from_request_parts(
+        parts: &mut Parts,
+        console: &Arc<Console>,
+    ) -> Result<Self, ApiError> {
+        let scoped = Scoped::from_request_parts(parts, console).await?;
+        let user = scoped.actor.user.ok_or_else(ApiError::forbidden)?;
+        Ok(Self(scoped, user))
+    }
+}
+
 /// May change who administers a workspace.
 pub struct OwnerScoped(pub Scoped);
 
@@ -506,6 +522,7 @@ async fn security_headers(request: Request, next: Next) -> Response {
 const WORKSPACE_TABS: &[&str] = &[
     "members",
     "codes",
+    "devices",
     "bans",
     "connections",
     "audit",
@@ -727,6 +744,15 @@ pub fn router(console: Arc<Console>) -> Router {
         )
         .route("/api/tokens/{id}/secret", get(s::global_token_secret))
         .route("/api/w/{ws}", get(w::overview))
+        .route("/api/w/{ws}/devices", get(devices::list))
+        .route(
+            "/api/w/{ws}/devices/{id}",
+            axum::routing::delete(devices::revoke),
+        )
+        .route(
+            "/api/w/{ws}/requests/{id}",
+            get(devices::request).post(devices::decide),
+        )
         .route("/api/w/{ws}/members", get(w::members))
         .route("/api/w/{ws}/members/kick", post(w::kick))
         .route("/api/w/{ws}/kicked", get(w::kicked))
