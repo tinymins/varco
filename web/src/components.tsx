@@ -1,7 +1,4 @@
 import {
-  Laptop,
-  Moon,
-  Sun,
   ArrowUpRight,
   Download,
   Monitor,
@@ -10,9 +7,10 @@ import {
   Command,
 } from "lucide-react";
 import { useState, useEffect, type ReactNode } from "react";
-import { SegmentedControl } from "./ui/SegmentedControl";
 import { AppleBanner, Spinner } from "./ui/Feedback";
 import "./style.css";
+
+export { Appearance } from "./ui/Appearance";
 
 // The module and the API share a prefix, including on a nested console route.
 export const root = new URL(/* @vite-ignore */ ".", import.meta.url);
@@ -99,7 +97,7 @@ export function Brand() {
   return (
     <span className="brand">
       <svg viewBox="0 0 32 32" aria-hidden="true">
-        <rect width="32" height="32" rx="8" fill="currentColor" />
+        <rect width="32" height="32" rx="8" fill="var(--accent)" />
         <path
           d="M8 9l8 15 8-15"
           stroke="var(--accent-contrast)"
@@ -112,63 +110,6 @@ export function Brand() {
       </svg>
       varco
     </span>
-  );
-}
-const themeKey = "varco.theme";
-function readTheme() {
-  try {
-    const value = localStorage.getItem(themeKey);
-    if (value === "light" || value === "dark") return value;
-  } catch {}
-  return "system";
-}
-const systemDark = matchMedia("(prefers-color-scheme: dark)");
-function applyTheme(theme: string) {
-  document.documentElement.dataset.theme =
-    theme === "system" ? (systemDark.matches ? "dark" : "light") : theme;
-}
-applyTheme(readTheme());
-systemDark.addEventListener("change", () => applyTheme(readTheme()));
-export function Appearance() {
-  const [theme, setTheme] = useState(readTheme);
-  return (
-    <SegmentedControl
-      className="appearance"
-      value={theme}
-      options={[
-        {
-          value: "system",
-          label: (
-            <span title="跟随系统">
-              <Laptop size={16} aria-label="跟随系统" />
-            </span>
-          ),
-        },
-        {
-          value: "light",
-          label: (
-            <span title="浅色">
-              <Sun size={16} aria-label="浅色" />
-            </span>
-          ),
-        },
-        {
-          value: "dark",
-          label: (
-            <span title="深色">
-              <Moon size={16} aria-label="深色" />
-            </span>
-          ),
-        },
-      ]}
-      onChange={(value) => {
-        setTheme(value);
-        applyTheme(value);
-        try {
-          localStorage.setItem(themeKey, value);
-        } catch {}
-      }}
-    />
   );
 }
 

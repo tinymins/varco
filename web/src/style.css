@@ -2,11 +2,6 @@
 @import "./ui/styles.css";
 
 :root {
-  --accent: #181818;
-  --accent-contrast: #fff;
-  --accent-hover: #383838;
-  --accent-ring: rgba(0, 0, 0, 0.14);
-  --accent-soft: var(--fill-quaternary);
   --bg-grouped-primary: #f7f7f7;
   --label-secondary: #636363;
   --line: 1px solid var(--separator);
@@ -17,11 +12,6 @@
   --radius: 16px;
 }
 :root[data-theme="dark"] {
-  --accent: #f4f4f4;
-  --accent-contrast: #101010;
-  --accent-hover: #dfdfdf;
-  --accent-ring: rgba(255, 255, 255, 0.18);
-  --accent-soft: var(--fill-quaternary);
   --bg-grouped-primary: #101010;
   --bg-grouped-secondary: #1a1a1a;
   --label-secondary: #b5b5b5;
@@ -121,10 +111,6 @@ code {
 .brand svg {
   width: 31px;
   height: 31px;
-}
-.appearance .sheet-seg-btn {
-  height: 29px;
-  padding-inline: 10px;
 }
 .quiet-link,
 .account-link {
@@ -257,10 +243,8 @@ nav a:hover {
   color: var(--ink);
 }
 nav a[aria-current] {
-  color: var(--ink);
-  background: var(--paper);
-  border: var(--line);
-  box-shadow: 0 1px 3px rgb(0 0 0 / 0.035);
+  color: var(--accent);
+  background: var(--accent-soft);
 }
 nav hr {
   border-color: var(--separator);
@@ -531,9 +515,10 @@ dd {
     width: 28px;
     height: 28px;
   }
-  .topbar .appearance .sheet-seg-btn {
-    padding-inline: 7px;
+  .topbar .toolbar-pill {
+    padding-inline: 8px;
   }
+  .topbar .toolbar-pill span,
   .account-link span {
     display: none;
   }

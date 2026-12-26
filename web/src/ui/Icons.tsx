@@ -62,3 +62,16 @@ export function AlertCircleIcon(props: IconProps) {
     </SFIcon>
   );
 }
+
+export function AppearanceIcon(props: IconProps) {
+  return (
+    <SFIcon {...props}>
+      <circle cx="12" cy="12" r="8.5" />
+      <path
+        d="M12 3.5a8.5 8.5 0 0 1 0 17V3.5Z"
+        fill="currentColor"
+        stroke="none"
+      />
+    </SFIcon>
+  );
+}
