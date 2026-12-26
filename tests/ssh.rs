@@ -415,8 +415,11 @@ async fn stopping_ends_sessions_and_their_processes() {
         .exec(true, "sh -c 'echo $$; sleep 300' & echo started; wait")
         .await
         .unwrap();
-    let seen = read_until(&mut piped, "\n").await;
-    let seen = seen + &read_until(&mut piped, "\n").await;
+    // The PID and "started" can arrive in the same SSH data message.
+    let mut seen = read_until(&mut piped, "\n").await;
+    if seen.matches('\n').count() < 2 {
+        seen.push_str(&read_until(&mut piped, "\n").await);
+    }
     let pid: i32 = seen
         .split_whitespace()
         .find_map(|word| word.parse().ok())
