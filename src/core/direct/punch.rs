@@ -65,7 +65,14 @@ impl Attempt {
             return Err("无可用候选地址");
         }
         let key = hmac::Key::new(hmac::HMAC_SHA256, &self.key);
-        let probe = probe(v4.as_ref(), v6.as_ref(), &mut targets, &key, self.initiator);
+        let probe = probe(
+            v4.as_ref(),
+            v6.as_ref(),
+            &mut targets,
+            &key,
+            self.initiator,
+            self.cidr,
+        );
         let (wait, failed) = if discovery.symmetric {
             (6, "端口映射随目标变化，打洞超时")
         } else {
@@ -117,18 +124,26 @@ async fn receive(socket: Option<&UdpSocket>, buf: &mut [u8]) -> (usize, SocketAd
     std::future::pending().await
 }
 
+fn routed_private(addr: SocketAddr, cidr: Ipv4Net) -> bool {
+    matches!(addr.ip(), IpAddr::V4(ip) if ip.is_private()
+        && !cidr.contains(&ip) && ip.octets()[3] != 255 && addr.port() >= 32768)
+}
+
 async fn probe(
     v4: Option<&UdpSocket>,
     v6: Option<&UdpSocket>,
     targets: &mut Vec<SocketAddr>,
     key: &hmac::Key,
     initiator: bool,
+    cidr: Ipv4Net,
 ) -> SocketAddr {
     // Every offer has an independent key. Checks from our own socket cannot
     // count as a response. A peer's observed port can differ from its STUN port.
     let check = message(key, initiator, CHECK);
     let ack = message(key, initiator, ANSWER);
     let nominate = message(key, initiator, NOMINATE);
+    let allow_private_mapping = targets.iter().any(|&addr| routed_private(addr, cidr));
+    let mut learned = None;
     let mut interval = tokio::time::interval(Duration::from_millis(50));
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut round = 0;
@@ -160,8 +175,24 @@ async fn probe(
         if n != check.len()
             || buf[0] != u8::from(!initiator)
             || hmac::verify(key, &buf[..2], &buf[2..n]).is_err()
-            || !targets.iter().any(|t| t.ip() == addr.ip())
         {
+            continue;
+        }
+        // A routed LAN can rewrite both IP and port. Only an authenticated
+        // check can introduce one extra exact endpoint for this offer.
+        let private = matches!(addr.ip(), IpAddr::V4(ip) if ip.is_private());
+        let new_mapping = private && !targets.contains(&addr);
+        if new_mapping {
+            if buf[1] != CHECK
+                || !allow_private_mapping
+                || learned.is_some()
+                || !routed_private(addr, cidr)
+                || targets.len() >= 16
+            {
+                continue;
+            }
+            learned = Some(addr);
+        } else if !private && !targets.iter().any(|t| t.ip() == addr.ip()) {
             continue;
         }
         let Some(socket) = (if addr.is_ipv4() { v4 } else { v6 }) else {
@@ -169,12 +200,12 @@ async fn probe(
         };
         match buf[1] {
             CHECK => {
-                let _ = socket.send_to(&ack, addr).await;
-                // Only the initiator can nominate. A late authenticated check
-                // must still prompt a round trip after our LAN retries stop.
-                if initiator && matches!(addr.ip(), IpAddr::V4(ip) if ip.is_private()) {
+                // Either role may be behind a translating router. Probe the
+                // observed endpoint once before replying, even on a late check.
+                if new_mapping || (initiator && private && learned != Some(addr)) {
                     let _ = socket.send_to(&check, addr).await;
                 }
+                let _ = socket.send_to(&ack, addr).await;
                 if !targets.contains(&addr) && targets.len() < 16 {
                     targets.push(addr);
                 }
