@@ -336,14 +336,16 @@ pub(super) async fn serve_ticket(
     // A managed key can change after download, even for unsigned templates.
     let prefix = if controller {
         embed::CONTROL_PREFIX
-    } else {
+    } else if record.ssh_pubkey.is_some() {
         embed::ASSIST_PREFIX
+    } else {
+        embed::JOIN_PREFIX
     };
-    if name.ends_with(".zip") {
+    if let Some(stem) = name.strip_suffix(".zip") {
         return serve_assist_zip(
             console,
             &path,
-            name,
+            stem,
             &credential,
             &ticket_id,
             prefix,
@@ -371,7 +373,7 @@ pub(super) async fn serve_ticket(
                 .chain(std::io::Cursor::new(slot))
                 .chain(tail);
             return Ok(stream_response(
-                &assist_static_name(name),
+                &static_name(name, prefix),
                 metadata.len(),
                 Body::from_stream(ReaderStream::new(chained)),
             ));
@@ -396,7 +398,7 @@ pub(super) async fn serve_ticket(
 async fn serve_assist_zip(
     console: &Console,
     path: &FilePath,
-    name: &str,
+    stem: &str,
     credential: &Credential,
     ticket_id: &TicketId,
     prefix: &'static str,
@@ -409,22 +411,22 @@ async fn serve_assist_zip(
     let credential = credential.clone();
     let pin = console.pin;
     let ticket_id = *ticket_id;
-    let base_name = name.to_owned();
+    let base_stem = stem.to_owned();
 
     let (download_name, out_bytes) =
         tokio::task::spawn_blocking(move || -> ApiResult<(String, Vec<u8>)> {
             let info = embed::inspect_macos_zip(&zip_bytes).map_err(internal)?;
-            if managed || info.formal_signature {
+            let (stem, bytes) = if managed || info.formal_signature {
                 let token =
                     ticket_token_for(info.embedded.as_ref(), &credential.server, &pin, &ticket_id)?;
-                let stem = format!("{prefix}{token}");
-                let out = embed::rename_macos_zip_bundle(&zip_bytes, &stem).map_err(internal)?;
-                Ok((format!("{stem}.zip"), out))
+                (format!("{prefix}{token}"), zip_bytes)
             } else {
                 let embedded = build_embedded_for_slot(info.embedded.as_ref(), &credential);
                 let out = embed::patch_macos_zip(&zip_bytes, &embedded).map_err(internal)?;
-                Ok((assist_static_name(&base_name), out))
-            }
+                (static_name(&base_stem, prefix), out)
+            };
+            let out = embed::rename_macos_zip_bundle(&bytes, &stem).map_err(internal)?;
+            Ok((format!("{stem}.zip"), out))
         })
         .await
         .map_err(internal)??;
@@ -501,11 +503,9 @@ fn ticket_token_for(
     }
 }
 
-fn assist_static_name(name: &str) -> String {
-    match name.strip_prefix("varco-") {
-        Some(rest) => format!("varco-assist-{rest}"),
-        None => format!("varco-assist-{name}"),
-    }
+fn static_name(name: &str, prefix: &str) -> String {
+    let rest = name.strip_prefix("varco-").unwrap_or(name);
+    format!("{prefix}{rest}")
 }
 
 fn stream_response(filename: &str, size: u64, body: Body) -> Response {

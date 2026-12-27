@@ -32,7 +32,7 @@ interface Secret {
 }
 interface Copies extends Secret {
   keyed: (Secret & { name: string; fingerprint: string })[];
-  managed: { fingerprint: string; assist_ticket: string } | null;
+  managed: { fingerprint: string; assist_ticket: string; controller_available: boolean } | null;
 }
 interface Addresses extends Copies {
   server: string;
@@ -88,19 +88,18 @@ function Package({
   );
 }
 function Share({ clients, secret, ssh }: { clients: Client[]; secret: Secret; ssh: boolean }) {
-  const info = secret.ticket ? { ticket: secret.ticket } : { code: secret.code };
+  const { ticket } = secret;
+  if (!ticket) return <CopyButton value={secret.code} />;
   return (
     <div className="actions">
       <CopyButton
-        label={ssh ? "复制协助链接" : "复制入网链接"}
-        value={async () =>
-          href("downloads?id=" + encodeURIComponent(secret.ticket ?? (await prepare(info)).ticket))
-        }
+        label={ssh ? "复制被控端链接" : "复制入网链接"}
+        value={href("downloads?id=" + encodeURIComponent(ticket))}
       />
       <Package
-        label={ssh ? "下载协助包" : "下载入网包"}
+        label={ssh ? "下载被控端" : "下载入网包"}
         clients={clients}
-        url={async (file) => downloadPath(file, (await prepare(info)).ticket)}
+        url={async (file) => downloadPath(file, (await prepare({ ticket })).ticket)}
       />
       {secret.code && <CopyButton value={secret.code} />}
     </div>
@@ -149,78 +148,81 @@ function Distribution({ path, close }: { path: string; close: () => void }) {
               )}
               {addresses.ip_error && <AppleBanner tone="warning">{addresses.ip_error}</AppleBanner>}
               <section className="secret">
-                <div className="toolbar">
-                  <strong>
-                    默认 Code<small>仅入网，不开启 SSH</small>
-                  </strong>
-                  <Share clients={clients} secret={shown} ssh={false} />
-                </div>
-                <code>{shown.code}</code>
-              </section>
-              <section className="secret">
-                <div className="toolbar">
-                  <strong>
-                    托管 SSH 密钥
-                    <small>{managed?.fingerprint ?? "服务器生成密钥，控制端与协助端自动同步。"}</small>
-                  </strong>
-                  {(managed || shown.ticket) && (
-                    <Edit
-                      label={managed ? "更换密钥" : "生成密钥"}
-                      submit={managed ? "更换密钥" : "生成密钥"}
-                      description={
-                        managed
-                          ? "在线设备将自动更新，当前 SSH 连接可能中断。已分发的控制端仍可使用。"
-                          : "为此 Code 生成一对托管密钥？"
-                      }
-                      action={() => api(path, "PATCH", { managed_key: managed ? "rotate" : "create" })}
-                      after={reload}
-                    />
-                  )}
-                </div>
-                {!shown.ticket ? (
-                  <small>此 Code 已过期或次数已用完，无法分发。</small>
-                ) : (
-                  managed && (
-                    <>
-                      <div className="toolbar">
-                        <strong>
-                          控制端<small>通过设备授权后可获取私钥，仅发给受信任的人员。</small>
-                        </strong>
-                        <Package
-                          clients={clients}
-                          label="下载控制端"
-                          url={async (file) =>
-                            href(
-                              "api/" + path + "/copies?controller=" + encodeURIComponent(file) + "&ip=" + ip,
-                            )
-                          }
-                        />
-                      </div>
-                      <div className="toolbar">
-                        <strong>
-                          被控端<small>将协助链接或协助包发给客户。</small>
-                        </strong>
-                        <Share clients={clients} secret={{ ticket: managed.assist_ticket, code: "" }} ssh />
-                      </div>
-                    </>
-                  )
+                {!shown.ticket && (
+                  <small>
+                    {managed?.controller_available
+                      ? "此 Code 的使用次数已用完，仅可下载控制端。"
+                      : managed
+                        ? "此 Code 已过期，无法分发。"
+                        : "此 Code 已过期或次数已用完，无法分发。"}
+                  </small>
                 )}
-              </section>
-              {!shown.keyed.length && (
-                <small>在“我的账号设置”里添加 SSH 公钥后，可分发快速援助包与联合 Code。</small>
-              )}
-              {shown.keyed.map((k) => (
-                <section className="secret" key={k.fingerprint}>
+                {managed?.controller_available && (
                   <div className="toolbar">
                     <strong>
-                      快速援助 · {k.name}
-                      <small>{k.fingerprint}</small>
+                      控制端<small>设备授权后，服务端会下发 SSH 私钥。请勿发给客户。</small>
                     </strong>
-                    <Share clients={clients} secret={k} ssh />
+                    <Package
+                      clients={clients}
+                      label="下载控制端"
+                      url={async (file) =>
+                        href("api/" + path + "/copies?controller=" + encodeURIComponent(file) + "&ip=" + ip)
+                      }
+                    />
                   </div>
-                  <code>{k.code}</code>
-                </section>
-              ))}
+                )}
+                {shown.ticket && managed && (
+                  <div className="toolbar">
+                    <strong>
+                      被控端<small>请将链接或程序发给客户。启动后自动获取公钥并开启 SSH。</small>
+                    </strong>
+                    <Share clients={clients} secret={{ ticket: managed.assist_ticket, code: "" }} ssh />
+                  </div>
+                )}
+                {managed && (
+                  <div className="toolbar">
+                    <strong>
+                      托管 SSH 密钥<small>{managed.fingerprint}</small>
+                    </strong>
+                    <Edit
+                      label="更换密钥"
+                      submit="更换密钥"
+                      description="在线设备将自动更新，当前 SSH 连接可能中断。已分发的控制端仍可使用。"
+                      action={() => api(path, "PATCH", { managed_key: "rotate" })}
+                      after={reload}
+                    />
+                  </div>
+                )}
+              </section>
+              <details>
+                <summary className="cursor-pointer">高级选项 · 普通入网与个人公钥快速援助</summary>
+                <div className="stack mt-3">
+                  <section className="secret">
+                    <div className="toolbar">
+                      <strong>
+                        普通入网<small>仅入网，不开启 SSH</small>
+                      </strong>
+                      <Share clients={clients} secret={shown} ssh={false} />
+                    </div>
+                    <code>{shown.code}</code>
+                  </section>
+                  {!shown.keyed.length && (
+                    <small>在“我的账号设置”里添加 SSH 公钥后，可分发快速援助包与联合 Code。</small>
+                  )}
+                  {shown.keyed.map((k) => (
+                    <section className="secret" key={k.fingerprint}>
+                      <div className="toolbar">
+                        <strong>
+                          快速援助 · {k.name}
+                          <small>{k.fingerprint}</small>
+                        </strong>
+                        <Share clients={clients} secret={k} ssh />
+                      </div>
+                      <code>{k.code}</code>
+                    </section>
+                  ))}
+                </div>
+              </details>
             </div>
           );
         }}
@@ -310,8 +312,10 @@ function EditCode({
           defaultValue={code?.max_uses ?? 3}
           disabled={!!code}
           required
-          hint="每次运行算一次"
         />
+      )}
+      {(kind === "once" || kind === "both") && (
+        <small>被控端和普通入网每次运行各计一次，已授权的托管控制端不占次数。</small>
       )}
       <Field
         id="code-note"
@@ -344,7 +348,7 @@ export function Codes({ base }: { base: string }) {
                 .filter(Boolean)
                 .join("，") || "永久",
               <StatusTag tone={c.status === "active" ? "positive" : "neutral"}>
-                {{ active: "可用", used: "已用完", expired: "已过期" }[c.status]}
+                {{ active: "可用", used: "次数已用完", expired: "已过期" }[c.status]}
               </StatusTag>,
               c.note || "—",
               c.used_by.map((u) => u.hostname + "（" + u.peer + "）").join("，") || "—",

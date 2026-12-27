@@ -1,7 +1,7 @@
 //! Pre-configured client binaries: either by writing launch settings into a fixed
 //! 4 KiB slot in an unsigned (or ad-hoc signed macOS) binary, or—once a binary carries
 //! an EV Authenticode / Apple Developer ID signature that must stay byte-for-byte
-//! intact—by naming the download `varco-assist-<ticket>` and redeeming the ticket over
+//! intact—by naming the download `varco-<role>-<ticket>` and redeeming the ticket over
 //! the relay's TLS port.
 use crate::credential::Pin;
 use flate2::read::DeflateDecoder;

@@ -78,7 +78,7 @@ impl Store {
                 "SELECT r.id, t.code_id, r.device_id, r.hostname, r.platform, r.controller_ip,
                     r.requested_at, r.expires_at, r.can_remember,
                     CASE WHEN r.denied THEN 'denied' WHEN r.approver IS NOT NULL THEN 'approved'
-                         WHEN r.expires_at <= ?3 THEN 'expired' ELSE 'pending' END
+                         WHEN r.expires_at <= ?3 OR c.expires_at <= ?3 THEN 'expired' ELSE 'pending' END
              FROM device_requests r JOIN managed_tickets t ON t.controller_ticket = r.ticket
              JOIN codes c ON c.id = t.code_id WHERE c.workspace_id = ?1 AND r.id = ?2",
                 params![workspace, id, now as i64],
@@ -118,6 +118,7 @@ impl Store {
             .query_row(
                 "SELECT r.hostname, r.confirmation, r.can_remember,
                         NOT r.denied AND r.approver IS NULL AND r.expires_at > ?3
+                        AND (c.expires_at IS NULL OR c.expires_at > ?3)
                  FROM device_requests r JOIN managed_tickets t ON t.controller_ticket = r.ticket
                  JOIN codes c ON c.id = t.code_id
                  WHERE c.workspace_id = ?1 AND r.id = ?2 AND EXISTS (

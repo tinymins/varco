@@ -4,8 +4,10 @@ use base64::{engine::general_purpose::URL_SAFE_NO_PAD as B64, Engine};
 use std::net::Ipv4Addr;
 use std::path::Path;
 
+pub const JOIN_PREFIX: &str = "varco-join-";
 pub const ASSIST_PREFIX: &str = "varco-assist-";
 pub const CONTROL_PREFIX: &str = "varco-control-";
+const TICKET_PREFIXES: [&str; 3] = [JOIN_PREFIX, ASSIST_PREFIX, CONTROL_PREFIX];
 pub type TicketId = [u8; 16];
 
 const TICKET_PINNED: u8 = 1;
@@ -152,7 +154,7 @@ pub fn encode_full_ticket(
 
 pub fn parse_ticket_token(input: &str) -> Result<ParsedTicket, TicketError> {
     let trimmed = input.trim();
-    let token = [ASSIST_PREFIX, CONTROL_PREFIX]
+    let token = TICKET_PREFIXES
         .into_iter()
         .find_map(|prefix| {
             let (start, rest) = trimmed.split_at_checked(prefix.len())?;
@@ -196,7 +198,7 @@ pub fn parse_ticket_token(input: &str) -> Result<ParsedTicket, TicketError> {
 /// browser and chat suffixes like ` (1)`, `(1)`, `（1）`, ` - 副本`, or `-1`.
 pub fn extract_ticket_from_name(name: &str) -> Option<ParsedTicket> {
     let lower = name.to_ascii_lowercase();
-    let start = [ASSIST_PREFIX, CONTROL_PREFIX]
+    let start = TICKET_PREFIXES
         .into_iter()
         .find_map(|prefix| lower.find(prefix).map(|pos| pos + prefix.len()))?;
     let tail = &name[start..];

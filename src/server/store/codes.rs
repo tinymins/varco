@@ -13,6 +13,7 @@ use russh::keys::PrivateKey;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
+use varco_core::store::RelayRole;
 
 fn secret_key(secret: &Secret) -> String {
     hex(&Sha256::digest(secret))
@@ -45,6 +46,7 @@ pub struct ManagedTickets {
     pub public_key: String,
     pub controller_ticket: TicketId,
     pub assist_ticket: TicketId,
+    pub code_expires_at: Option<u64>,
 }
 
 fn new_managed_key() -> (String, String) {
@@ -70,6 +72,13 @@ pub struct CodeLimits {
 impl CodeLimits {
     fn is_permanent(self) -> bool {
         self.max_uses.is_none() && self.expires_at.is_none()
+    }
+
+    fn check_expiry(self, now: u64) -> Result<(), AdmitError> {
+        if self.expires_at.is_some_and(|at| now >= at) {
+            return Err(AdmitError::Reject(RejectReason::CodeExpired));
+        }
+        Ok(())
     }
 }
 
@@ -190,6 +199,16 @@ impl Store {
         client_id: &str,
         now: u64,
     ) -> Result<Option<AdmittedCode>, AdmitError> {
+        self.admit_member(secret, client_id, RelayRole::Peer, now)
+    }
+
+    pub(super) fn admit_member(
+        self: &Arc<Self>,
+        secret: &Secret,
+        client_id: &str,
+        role: RelayRole,
+        now: u64,
+    ) -> Result<Option<AdmittedCode>, AdmitError> {
         let hash = secret_key(secret);
         let client = client_key(client_id);
         let mut guard = self.lock();
@@ -221,6 +240,12 @@ impl Store {
                 reservation,
             }))
         };
+        // Only an authenticated controller session gets this role. Leave all
+        // uses, including the last one, for peers and assisted clients.
+        if role == RelayRole::Controller {
+            limits.check_expiry(now)?;
+            return admitted(None);
+        }
         // No limit to protect, so nothing to record for every run of every machine.
         if limits.is_permanent() {
             return admitted(None);
@@ -239,9 +264,7 @@ impl Store {
         if already > 0 {
             return admitted(None);
         }
-        if limits.expires_at.is_some_and(|at| now >= at) {
-            return Err(AdmitError::Reject(RejectReason::CodeExpired));
-        }
+        limits.check_expiry(now)?;
         if let Some(max) = limits.max_uses {
             let held = inner
                 .pending
@@ -458,18 +481,40 @@ impl Store {
     }
 
     pub fn create_managed_key(&self, workspace: WorkspaceId, id: &str) -> Result<(), ChangeError> {
-        let (public, private) = new_managed_key();
-        let created = self.lock().db.execute(
-            "INSERT INTO managed_keys (code_id, public_key, private_key)
-             SELECT id, ?3, ?4 FROM codes WHERE workspace_id = ?1 AND id = ?2
-             ON CONFLICT(code_id) DO NOTHING",
-            params![workspace, id, public, private],
-        )?;
-        if created == 0 {
-            self.code_secret(workspace, id)?;
+        if !self.ensure_managed_key(workspace, id)? {
             return Err(ChangeError::Conflict("此 Code 已有托管密钥".to_owned()));
         }
         Ok(())
+    }
+
+    /// Only the first distribution creates a key. All addresses share it.
+    pub fn ensure_managed_key(
+        &self,
+        workspace: WorkspaceId,
+        id: &str,
+    ) -> Result<bool, ChangeError> {
+        let guard = self.lock();
+        let has_key: bool = guard
+            .db
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM managed_keys WHERE code_id = codes.id)
+                 FROM codes WHERE workspace_id = ?1 AND id = ?2",
+                params![workspace, id],
+                |row| row.get(0),
+            )
+            .optional()?
+            .ok_or(ChangeError::NotFound)?;
+        if has_key {
+            return Ok(false);
+        }
+        let (public, private) = new_managed_key();
+        let created = guard.db.execute(
+            "INSERT INTO managed_keys (code_id, public_key, private_key)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(code_id) DO NOTHING",
+            params![id, public, private],
+        )?;
+        Ok(created == 1)
     }
 
     pub fn rotate_managed_key(&self, workspace: WorkspaceId, id: &str) -> Result<(), ChangeError> {
@@ -495,13 +540,19 @@ impl Store {
     ) -> rusqlite::Result<Option<ManagedTickets>> {
         let guard = self.lock();
         let address = server_override.unwrap_or_default();
-        let Some(public_key) = guard
+        let Some((public_key, code_expires_at)) = guard
             .db
             .query_row(
-                "SELECT public_key FROM managed_keys JOIN codes ON codes.id = managed_keys.code_id
-             WHERE codes.workspace_id = ?1 AND codes.id = ?2",
+                "SELECT public_key, codes.expires_at
+                 FROM managed_keys JOIN codes ON codes.id = managed_keys.code_id
+                 WHERE codes.workspace_id = ?1 AND codes.id = ?2",
                 params![workspace, id],
-                |row| row.get(0),
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get::<_, Option<i64>>(1)?.map(|at| at as u64),
+                    ))
+                },
             )
             .optional()?
         else {
@@ -521,6 +572,7 @@ impl Store {
                 |row| {
                     Ok(ManagedTickets {
                         public_key,
+                        code_expires_at,
                         controller_ticket: row.get(0)?,
                         assist_ticket: row.get(1)?,
                     })
@@ -613,7 +665,11 @@ impl Store {
         let Some((record, limits)) = lookup_assist_ticket(&guard.db, ticket)? else {
             return Ok(None);
         };
-        check_fresh_run_limits(&guard, &record.code_id, limits, now)?;
+        if record.controller {
+            limits.check_expiry(now)?;
+        } else {
+            check_fresh_run_limits(&guard, &record.code_id, limits, now)?;
+        }
         Ok(Some(record))
     }
 }
@@ -667,12 +723,7 @@ fn check_fresh_run_limits(
     limits: CodeLimits,
     now: u64,
 ) -> Result<(), AdmitError> {
-    if limits.is_permanent() {
-        return Ok(());
-    }
-    if limits.expires_at.is_some_and(|at| now >= at) {
-        return Err(AdmitError::Reject(RejectReason::CodeExpired));
-    }
+    limits.check_expiry(now)?;
     if let Some(max) = limits.max_uses {
         let used: i64 = inner.db.query_row(
             "SELECT COUNT(*) FROM code_uses WHERE code_id = ?1",

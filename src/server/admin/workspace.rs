@@ -230,6 +230,7 @@ pub struct KeyedCode {
 struct ManagedCopies {
     fingerprint: String,
     assist_ticket: String,
+    controller_available: bool,
 }
 
 fn managed_copies(
@@ -237,6 +238,7 @@ fn managed_copies(
     workspace: WorkspaceId,
     code: &str,
     server: Option<&str>,
+    now: u64,
 ) -> ApiResult<Option<ManagedCopies>> {
     let Some(tickets) = store.managed_tickets(workspace, code, server)? else {
         return Ok(None);
@@ -245,6 +247,7 @@ fn managed_copies(
     Ok(Some(ManagedCopies {
         fingerprint: ssh_store::fingerprint(&public),
         assist_ticket: B64.encode(tickets.assist_ticket),
+        controller_available: tickets.code_expires_at.is_none_or(|at| now < at),
     }))
 }
 
@@ -361,7 +364,6 @@ pub async fn code_copies(
 ) -> ApiResult<Response> {
     let id = scoped.workspace.id;
     let store = console.store();
-    let now = unix_now();
     // The address as it is now, so a Code copied after it changed still connects.
     let credential = Credential {
         server: public_addr(&console)?,
@@ -389,6 +391,11 @@ pub async fn code_copies(
         Ok(None) => (None, None),
         Err(message) => (None, Some(message)),
     };
+    let now = unix_now();
+    let ticket = ticket_for(store, &credential, &default_addr, now)?;
+    if ticket.is_some() && store.ensure_managed_key(id, &code)? {
+        console.audit(&scoped.actor, Some(id), "create_managed_key", &code);
+    }
     if let Some(file) = options.controller {
         let server = if options.ip {
             Some(
@@ -414,16 +421,15 @@ pub async fn code_copies(
         Some(user) => store.ssh_keys(user)?,
         None => Vec::new(),
     };
-    let ticket = ticket_for(store, &credential, &default_addr, now)?;
     let keyed = keyed_codes(store, &credential, &default_addr, &keys, now)?;
-    let managed = managed_copies(store, id, &code, None)?;
+    let managed = managed_copies(store, id, &code, None, now)?;
     let ip = if let Some(direct) = direct {
         Some(IpCopies {
             address: direct.server.clone(),
             code: direct.encode(),
             ticket: ticket_for(store, &direct, &default_addr, now)?,
             keyed: keyed_codes(store, &direct, &default_addr, &keys, now)?,
-            managed: managed_copies(store, id, &code, Some(&direct.server))?,
+            managed: managed_copies(store, id, &code, Some(&direct.server), now)?,
         })
     } else {
         None

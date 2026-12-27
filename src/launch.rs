@@ -1,6 +1,6 @@
 //! What the client should do on start, for packages that need no typing: settings
 //! come from the command line, the environment, a file beside the executable, a
-//! 4 KiB slot inside the binary, or a `varco-assist-<ticket>` download name.
+//! 4 KiB slot inside the binary, or a `varco-<role>-<ticket>` download name.
 use crate::core::error::FailReason;
 use crate::credential::{Credential, Pin};
 use crate::embed::{self, Embedded, ParsedTicket, TicketId};
@@ -276,7 +276,7 @@ impl Launch {
         Ok(resolved)
     }
 
-    /// Parses either a `varco://` Code or a `varco-assist-...` ticket string.
+    /// Parses a `varco://` Code, a bare ticket, or its download filename.
     pub fn target(&self, input: &str) -> Result<Target, String> {
         let trimmed = input.trim();
         if trimmed.starts_with("varco://") {

@@ -30,14 +30,13 @@ impl RelayStore for Store {
         let (base, managed) = self
             .network_credential(secret, client, now)
             .map_err(Refusal::internal)?;
-        let lease_id = self
-            .role(managed.as_deref().unwrap_or_default())
-            .lease_id(client.client_id);
+        let role = self.role(managed.as_deref().unwrap_or_default());
+        let lease_id = role.lease_id(client.client_id);
         let blocked = |workspace| {
             self.blocked(workspace, &lease_id, client.device, client.peer, now)
                 .map_err(Refusal::internal)
         };
-        let admitted = match self.admit_code(&base, &lease_id, now) {
+        let admitted = match self.admit_member(&base, &lease_id, role, now) {
             Ok(Some(admitted)) => admitted,
             Ok(None) => return Err(RejectReason::InvalidCredential.into()),
             Err(AdmitError::Reject(reason)) => {

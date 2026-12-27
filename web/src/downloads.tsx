@@ -61,7 +61,7 @@ function Downloads() {
       <Load load={load}>
         {([catalog, inv]) => {
           const best = catalog.clients.find((c) => c.os === os && c.cpu === cpu);
-          const title = !inv ? "下载 Varco 客户端" : inv.has_ssh_pubkey ? "下载远程协助程序" : "下载入网包";
+          const title = !inv ? "下载 Varco 客户端" : inv.has_ssh_pubkey ? "下载远程协助被控端" : "下载入网包";
           const desc = !inv
             ? "无需安装。打开客户端，粘贴管理员发来的 Code 即可入网。"
             : inv.has_ssh_pubkey
@@ -81,7 +81,7 @@ function Downloads() {
                     download={inv ? undefined : best.file}
                   >
                     <Download size={19} /> 下载 {best.platform}{" "}
-                    {inv ? (inv.has_ssh_pubkey ? "协助程序" : "入网包") : "版"} · {best.arch}
+                    {inv ? (inv.has_ssh_pubkey ? "被控端" : "入网包") : "版"} · {best.arch}
                     <span>{bytes(best.size)}</span>
                   </a>
                 )}
