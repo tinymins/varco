@@ -601,8 +601,7 @@ fn install_appearance(app: &App) {
     });
 }
 
-#[cfg(varco_custom_ui)]
-fn install_custom_ui(app: &App, session: Rc<RefCell<Option<Session>>>) {
+fn install_window_controls(app: &App) {
     use slint::winit_030::WinitWindowAccessor;
 
     let weak = app.as_weak();
@@ -633,6 +632,10 @@ fn install_custom_ui(app: &App, session: Rc<RefCell<Option<Session>>>) {
                 .dispatch_event(slint::platform::WindowEvent::CloseRequested);
         }
     });
+}
+
+#[cfg(varco_custom_ui)]
+fn install_member_refresh(app: &App, session: Rc<RefCell<Option<Session>>>) {
     let weak = app.as_weak();
     app.on_refresh_members(move || {
         let Some(app) = weak.upgrade() else { return };
@@ -1013,6 +1016,17 @@ impl SessionEnv {
             managed,
         } = access;
         let assist_mode = package_key.is_some();
+        #[cfg(not(varco_custom_ui))]
+        app.set_window_role(
+            if assist_mode {
+                "被控端"
+            } else if managed.is_some() {
+                "控制端"
+            } else {
+                "组网"
+            }
+            .into(),
+        );
         select_role(app, assist_mode);
         let credential_guard = match self.instances.acquire_credential(&credential) {
             Ok(guard) => guard,
@@ -1093,6 +1107,8 @@ fn begin_ticket_session(
 ) {
     let gen = attempt_gen.get().wrapping_add(1);
     attempt_gen.set(gen);
+    #[cfg(not(varco_custom_ui))]
+    app.set_window_role(SharedString::new());
     select_role(app, true);
     app.set_auth_url(SharedString::new());
     app.set_error_text(SharedString::new());
@@ -1181,6 +1197,7 @@ pub fn run(runtime: Handle, launch: &Launch) -> Result<(), slint::PlatformError>
     selector.select()?;
 
     let app = App::new()?;
+    install_window_controls(&app);
     #[cfg(not(varco_custom_ui))]
     install_appearance(&app);
     #[cfg(windows)]
@@ -1195,7 +1212,7 @@ pub fn run(runtime: Handle, launch: &Launch) -> Result<(), slint::PlatformError>
     }
     let session: Rc<RefCell<Option<Session>>> = Rc::default();
     #[cfg(varco_custom_ui)]
-    install_custom_ui(&app, session.clone());
+    install_member_refresh(&app, session.clone());
     let ssh_service: Rc<RefCell<Option<SshService>>> = Rc::default();
     let client_run: Rc<RefCell<ClientRun>> = Rc::default();
     let last_retry: Rc<RefCell<Option<PendingRetry>>> = Rc::default();

@@ -95,10 +95,25 @@ export component Action inherits Control {
     }
 }
 
+export component WindowButton inherits Control {
+    in property <image> glyph;
+    in property <bool> danger;
+    height: 30px;
+    border-radius: 7px;
+    background: root.pressed ? (root.danger ? #b5232e : Theme.line)
+        : root.hovered ? (root.danger ? #da3340 : Theme.hover) : transparent;
+    Image {
+        width: 16px; height: 16px;
+        source: root.glyph;
+        colorize: root.danger && (root.hovered || root.pressed) ? white
+            : root.hovered ? Theme.ink : Theme.subtle;
+    }
+}
+
 component Mode inherits Control {
     in property <image> glyph;
     in property <bool> selected;
-    width: 32px;
+    horizontal-stretch: 1;
     height: 26px;
     border-radius: 7px;
     accessible-checked: root.selected;
@@ -114,7 +129,7 @@ component Mode inherits Control {
 export component AppearancePicker inherits Rectangle {
     in property <Appearance> mode;
     callback choose(Appearance);
-    width: 104px; height: 32px;
+    height: 32px;
     background: Theme.hover;
     border-radius: 10px;
     HorizontalLayout {
