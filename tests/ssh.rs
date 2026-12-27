@@ -455,6 +455,10 @@ async fn stopping_ends_sessions_and_their_processes() {
     .await;
     assert!(gone.is_ok(), "processes outlived the server");
 
+    tokio::time::timeout(WAIT, session)
+        .await
+        .expect("client did not disconnect")
+        .unwrap();
     TcpListener::bind(server.addr)
         .await
         .expect("port was not released");
