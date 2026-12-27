@@ -1,9 +1,7 @@
 (function () {
   "use strict";
-  var reduced = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
 
-  // Download buttons fetch the build for this system. Anything unrecognised, such
-  // as a phone, keeps the link to the full list: there is no build to offer it.
+  // Phones and unrecognised platforms keep the link to the full list.
   var RELEASES = "https://github.com/tinymins/varco/releases/latest/download/";
   var BUILDS = {
     windows: {
@@ -45,13 +43,9 @@
   function applyBuild(os, arch) {
     var build = BUILDS[os];
     var target = build[arch];
-    var links = document.querySelectorAll("[data-direct-download]");
-    Array.prototype.forEach.call(links, function (link) {
-      link.href = RELEASES + target.file;
-      if (!link.hasAttribute("data-short")) {
-        link.textContent = "下载 " + build.name + " 版（" + target.label + "）";
-      }
-    });
+    var link = document.querySelector("[data-direct-download]");
+    link.href = RELEASES + target.file;
+    link.textContent = "下载 " + build.name + " 版（" + target.label + "）";
   }
 
   var os = detectOs();
@@ -67,94 +61,5 @@
         else if (values.architecture === "x86") applyBuild(os, "x64");
       }).catch(function () {});
     }
-  }
-
-  // The hero window plays the same steps a person goes through.
-  var SAMPLE = "varco://q7Hk2mXzP0vLtR9dYwN4sBfE8uGc";
-  var demo = document.getElementById("demo");
-  if (!demo) return;
-  var panes = {
-    entry: demo.querySelector('[data-pane="entry"]'),
-    joined: demo.querySelector('[data-pane="joined"]')
-  };
-  var codeEl = document.getElementById("demo-code");
-  var confirmEl = document.getElementById("demo-confirm");
-  var upEl = document.getElementById("demo-up");
-  var downEl = document.getElementById("demo-down");
-  var rttEl = document.getElementById("demo-rtt");
-
-  function show(name) {
-    panes.entry.hidden = name !== "entry";
-    panes.joined.hidden = name !== "joined";
-  }
-  function formatKb(kb) {
-    return kb < 1024 ? kb.toFixed(0) + " KB" : (kb / 1024).toFixed(1) + " MB";
-  }
-  function setTraffic(up, down) {
-    upEl.textContent = formatKb(up);
-    downEl.textContent = formatKb(down);
-  }
-
-  if (reduced) {
-    setTraffic(1229, 8602);
-    show("joined");
-    return;
-  }
-
-  var timers = [];
-  var ticker = null;
-  function later(ms, fn) { timers.push(setTimeout(fn, ms)); }
-  function stop() {
-    timers.forEach(clearTimeout);
-    timers = [];
-    if (ticker) clearInterval(ticker);
-    ticker = null;
-  }
-  function play() {
-    stop();
-    show("entry");
-    codeEl.textContent = "";
-    confirmEl.textContent = "确认";
-    confirmEl.classList.remove("busy", "press");
-    // Pasted, not typed: that is what actually happens.
-    later(1300, function () { codeEl.textContent = SAMPLE; });
-    later(2300, function () { confirmEl.classList.add("press"); });
-    later(2450, function () {
-      confirmEl.classList.remove("press");
-      confirmEl.classList.add("busy");
-      confirmEl.textContent = "连接中…";
-    });
-    later(3500, function () {
-      var up = 0, down = 0;
-      setTraffic(up, down);
-      show("joined");
-      ticker = setInterval(function () {
-        up += 2 + Math.random() * 6;
-        down += 6 + Math.random() * 24;
-        setTraffic(up, down);
-        rttEl.textContent = 34 + Math.floor(Math.random() * 9) + " ms";
-      }, 700);
-    });
-    later(14000, play);
-  }
-
-  // Nothing runs while the window is off screen.
-  if ("IntersectionObserver" in window) {
-    var playing = false;
-    new IntersectionObserver(function (entries) {
-      var visible = entries[0].isIntersecting;
-      if (visible && !playing) { playing = true; play(); }
-      else if (!visible && playing) { playing = false; stop(); }
-    }).observe(demo);
-  } else {
-    play();
-  }
-
-  var svg = document.getElementById("relay-svg");
-  if (svg && svg.pauseAnimations && "IntersectionObserver" in window) {
-    new IntersectionObserver(function (entries) {
-      if (entries[0].isIntersecting) svg.unpauseAnimations();
-      else svg.pauseAnimations();
-    }).observe(svg);
   }
 })();
