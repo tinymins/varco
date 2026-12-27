@@ -15,6 +15,11 @@ use varco::credential::generate_secret;
 
 const WAIT: Duration = Duration::from_secs(30);
 
+// A PTY fork can briefly inherit another test's listener and prevent rebinding
+// its port. Only the shutdown test needs exclusive access.
+#[cfg(unix)]
+static PTY_LOCK: tokio::sync::RwLock<()> = tokio::sync::RwLock::const_new(());
+
 fn new_key() -> PrivateKey {
     PrivateKey::from(Ed25519Keypair::from_seed(&generate_secret()))
 }
@@ -222,6 +227,8 @@ async fn read_until(channel: &mut russh::Channel<client::Msg>, needle: &str) -> 
 
 #[tokio::test]
 async fn interactive_shell_runs_in_a_pty() {
+    #[cfg(unix)]
+    let _guard = PTY_LOCK.read().await;
     let server = start().await;
     let session = login(&server).await;
     let mut channel = session.channel_open_session().await.unwrap();
@@ -249,6 +256,7 @@ async fn interactive_shell_runs_in_a_pty() {
 #[cfg(unix)]
 #[tokio::test]
 async fn window_size_reaches_the_pty() {
+    let _guard = PTY_LOCK.read().await;
     let server = start().await;
     let session = login(&server).await;
     let mut channel = session.channel_open_session().await.unwrap();
@@ -407,6 +415,7 @@ fn alive(pid: i32) -> bool {
 #[cfg(unix)]
 #[tokio::test]
 async fn stopping_ends_sessions_and_their_processes() {
+    let _guard = PTY_LOCK.write().await;
     let server = start().await;
     let session = login(&server).await;
 
