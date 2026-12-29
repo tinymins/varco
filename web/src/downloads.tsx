@@ -20,6 +20,13 @@ function platform() {
   if (text.includes("mac")) return "macos";
   if (text.includes("linux")) return "linux";
 }
+function guessArch(os?: string) {
+  const text = (navigator.userAgent + " " + navigator.platform).toLowerCase();
+  if (os === "macos" || /aarch64|arm64/.test(text)) return "arm64";
+  // navigator.platform can be Win32 even on a 64-bit system.
+  if (os === "windows" && !/win64|wow64|x64|x86_64|amd64/.test(text)) return "x86";
+  return "x64";
+}
 function invitation() {
   const ticket = new URLSearchParams(location.search).get("id")?.trim();
   if (ticket) return { ticket };
@@ -33,21 +40,24 @@ function invitation() {
 }
 function Downloads() {
   const os = platform();
-  const [cpu, setCpu] = useState(
-    os === "macos" || /aarch64|arm64/i.test(navigator.userAgent + " " + navigator.platform) ? "arm64" : "x64",
-  );
+  const [cpu, setCpu] = useState(() => guessArch(os));
   useEffect(() => {
     const { userAgentData } = navigator as Navigator & {
-      userAgentData?: { getHighEntropyValues(keys: string[]): Promise<{ architecture: string }> };
+      userAgentData?: {
+        getHighEntropyValues(keys: string[]): Promise<{ architecture?: string; bitness?: string; wow64?: boolean }>;
+      };
     };
     userAgentData
-      ?.getHighEntropyValues(["architecture"])
-      .then(({ architecture }) => {
-        if (architecture === "arm" || architecture === "x86")
-          setCpu(architecture === "arm" ? "arm64" : "x64");
+      ?.getHighEntropyValues(["architecture", "bitness", "wow64"])
+      .then(({ architecture, bitness, wow64 }) => {
+        if (architecture === "arm") setCpu("arm64");
+        else if (architecture === "x86") {
+          if (os !== "windows" || bitness === "64" || wow64) setCpu("x64");
+          else if (bitness === "32") setCpu("x86");
+        }
       })
       .catch(() => {});
-  }, []);
+  }, [os]);
   const load = async () => {
     const payload = invitation();
     return Promise.all([getCatalog(), payload ? prepare(payload) : null]);

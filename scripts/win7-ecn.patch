@@ -1,0 +1,116 @@
+--- a/src/windows.rs
++++ b/src/windows.rs
+@@ -26,4 +26,6 @@
+ pub struct UdpSocketState {
+     last_send_error: Mutex<Instant>,
++    ecn_v4: bool,
++    ecn_v6: bool,
+ }
+
+@@ -69,5 +71,13 @@
+         }
+
+-        if is_ipv4 {
++        // Windows 7 can lack ECN. Probe each family independently on dual-stack sockets.
++        let enable_ecn = |level, option| {
++            match set_socket_option(&*socket.0, level, option, OPTION_ON) {
++                Ok(()) => Ok(true),
++                Err(err) if err.raw_os_error() == Some(WinSock::WSAENOPROTOOPT) => Ok(false),
++                Err(err) => Err(err),
++            }
++        };
++        let ecn_v4 = if is_ipv4 {
+             set_socket_option(
+                 &*socket.0,
+@@ -83,13 +93,10 @@
+                 OPTION_ON,
+             )?;
+-            set_socket_option(
+-                &*socket.0,
+-                WinSock::IPPROTO_IP,
+-                WinSock::IP_RECVECN,
+-                OPTION_ON,
+-            )?;
+-        }
+-
+-        if is_ipv6 {
++            enable_ecn(WinSock::IPPROTO_IP, WinSock::IP_RECVECN)?
++        } else {
++            false
++        };
++
++        let ecn_v6 = if is_ipv6 {
+             set_socket_option(
+                 &*socket.0,
+@@ -106,14 +113,13 @@
+             )?;
+
+-            set_socket_option(
+-                &*socket.0,
+-                WinSock::IPPROTO_IPV6,
+-                WinSock::IPV6_RECVECN,
+-                OPTION_ON,
+-            )?;
+-        }
++            enable_ecn(WinSock::IPPROTO_IPV6, WinSock::IPV6_RECVECN)?
++        } else {
++            false
++        };
+
+         let now = Instant::now();
+         Ok(Self {
++            ecn_v4,
++            ecn_v6,
+             last_send_error: Mutex::new(now.checked_sub(2 * IO_ERROR_LOG_INTERVAL).unwrap_or(now)),
+         })
+@@ -154,5 +160,5 @@
+     /// instead.
+     pub fn send(&self, socket: UdpSockRef<'_>, transmit: &Transmit<'_>) -> io::Result<()> {
+-        match send(socket, transmit) {
++        match self.try_send(socket, transmit) {
+             Ok(()) => Ok(()),
+             Err(e) if e.kind() == io::ErrorKind::WouldBlock => Err(e),
+@@ -167,5 +173,5 @@
+     /// Sends a [`Transmit`] on the given socket without any additional error handling.
+     pub fn try_send(&self, socket: UdpSockRef<'_>, transmit: &Transmit<'_>) -> io::Result<()> {
+-        send(socket, transmit)
++        send(self, socket, transmit)
+     }
+
+@@ -246,9 +252,9 @@
+                     dst_ip = Some(IpAddr::from(unsafe { pktinfo.ipi6_addr.u.Byte }));
+                 }
+-                (WinSock::IPPROTO_IP, WinSock::IP_ECN) => {
++                (WinSock::IPPROTO_IP, WinSock::IP_ECN) if self.ecn_v4 => {
+                     // ECN is a C integer https://learn.microsoft.com/en-us/windows/win32/winsock/winsock-ecn
+                     ecn_bits = unsafe { cmsg::decode::<c_int, WinSock::CMSGHDR>(cmsg) };
+                 }
+-                (WinSock::IPPROTO_IPV6, WinSock::IPV6_ECN) => {
++                (WinSock::IPPROTO_IPV6, WinSock::IPV6_ECN) if self.ecn_v6 => {
+                     // ECN is a C integer https://learn.microsoft.com/en-us/windows/win32/winsock/winsock-ecn
+                     ecn_bits = unsafe { cmsg::decode::<c_int, WinSock::CMSGHDR>(cmsg) };
+@@ -323,5 +329,5 @@
+ }
+
+-fn send(socket: UdpSockRef<'_>, transmit: &Transmit<'_>) -> io::Result<()> {
++fn send(state: &UdpSocketState, socket: UdpSockRef<'_>, transmit: &Transmit<'_>) -> io::Result<()> {
+     // we cannot use [`socket2::sendmsg()`] and [`socket2::MsgHdr`] as we do not have access
+     // to the inner field which holds the WSAMSG
+@@ -382,7 +388,7 @@
+     let is_ipv4 = transmit.destination.is_ipv4()
+         || matches!(transmit.destination.ip(), IpAddr::V6(addr) if addr.to_ipv4_mapped().is_some());
+-    if is_ipv4 {
++    if is_ipv4 && state.ecn_v4 {
+         encoder.push(WinSock::IPPROTO_IP, WinSock::IP_ECN, ecn);
+-    } else {
++    } else if !is_ipv4 && state.ecn_v6 {
+         encoder.push(WinSock::IPPROTO_IPV6, WinSock::IPV6_ECN, ecn);
+     }
+@@ -398,4 +404,7 @@
+
+     encoder.finish();
++    if wsa_msg.Control.len == 0 {
++        wsa_msg.Control.buf = ptr::null_mut();
++    }
+
+     let mut len = 0;

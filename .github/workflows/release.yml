@@ -18,12 +18,16 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { arch: x64, target: x86_64-pc-windows-msvc }
+          - { arch: x64, target: x86_64-win7-windows-msvc }
+          - { arch: x86, target: i686-win7-windows-msvc }
           - { arch: arm64, target: aarch64-pc-windows-msvc }
     steps:
       - uses: actions/checkout@v4
-      - run: rustup update stable; rustup default stable; rustup target add ${{ matrix.target }}
-      - run: cargo build --locked --release --features gui --target ${{ matrix.target }}
+      - if: matrix.arch != 'arm64'
+        run: rustup toolchain install 1.99.0 --profile minimal --component rust-src --no-self-update
+      - if: matrix.arch == 'arm64'
+        run: rustup update stable && rustup default stable && rustup target add ${{ matrix.target }}
+      - run: python scripts/build-windows.py --arch ${{ matrix.arch }}
       - name: Verify Windows runtime and API imports
         shell: bash
         run: |
@@ -152,7 +156,7 @@ jobs:
             esac
             install -m 755 "$client" "$PACKAGE/clients/"
           done
-          [ "$(ls "$PACKAGE/clients" | wc -l)" = 8 ]
+          [ "$(ls "$PACKAGE/clients" | wc -l)" = 9 ]
           tar -czf "$PACKAGE.tar.gz" "$PACKAGE"
       - uses: actions/upload-artifact@v4
         with:

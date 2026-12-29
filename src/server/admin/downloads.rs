@@ -28,8 +28,15 @@ const SITE: &str = match option_env!("VARCO_SITE_URL") {
 };
 
 /// The only names ever served, so a request can never name a path of its own.
-const CLIENTS: [(&str, &str, &str, &str, &str); 8] = [
+const CLIENTS: [(&str, &str, &str, &str, &str); 9] = [
     ("varco-windows-x64.exe", "windows", "Windows", "x64", "x64"),
+    (
+        "varco-windows-x86.exe",
+        "windows",
+        "Windows",
+        "x86",
+        "x86（32 位）",
+    ),
     (
         "varco-windows-arm64.exe",
         "windows",

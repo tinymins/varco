@@ -30,11 +30,11 @@
 
 | 平台 | 文件 | 用途 |
 |---|---|---|
-| Windows | `varco-windows-x64.exe`、`varco-windows-arm64.exe` | 窗口客户端 |
+| Windows | `varco-windows-x64.exe`、`varco-windows-x86.exe`、`varco-windows-arm64.exe` | 窗口客户端。x64 和 x86 支持 Windows 7 及以上版本，32 位 Windows 请选择 x86 |
 | macOS | `varco-macos-arm64.zip`、`varco-macos-x64.zip` | 窗口客户端 |
 | Linux 桌面 | `varco-linux-gui-x64`、`varco-linux-gui-arm64` | 窗口客户端，需要 glibc 2.36 以上和 fontconfig |
 | Linux 服务器 | `varco-linux-x64`、`varco-linux-arm64` | 服务端和无界面客户端，静态链接 |
-| 服务端包 | `varco-server-linux-x64.tar.gz`、`varco-server-linux-arm64.tar.gz` | 服务端加上面所有客户端，用户可以直接从后台下载客户端 |
+| 服务端包 | `varco-server-linux-x64.tar.gz`、`varco-server-linux-arm64.tar.gz` | 含服务端和上面 9 个客户端，用户可以直接从后台下载客户端 |
 
 已经有服务端的话，也可以打开后台地址下的 `/downloads` 页面下载，不用登录，页面会默认突出当前系统对应的版本。登录页有它的链接，管理页也有“下载客户端”标签页。
 
@@ -203,7 +203,7 @@ macOS 的 `varco.app` 请把配置放在 `varco.app/Contents/MacOS/varco.toml`�
 
 ### 安装（Docker Compose）
 
-[vmins/varco](https://hub.docker.com/r/vmins/varco) 支持 Linux amd64 和 arm64，包含后台可下载的全部 8 个客户端。把 [compose.yaml](compose.yaml) 放在一个独立目录里，进入该目录执行：
+[vmins/varco](https://hub.docker.com/r/vmins/varco) 支持 Linux amd64 和 arm64，包含后台可下载的全部 9 个客户端。把 [compose.yaml](compose.yaml) 放在一个独立目录里，进入该目录执行：
 
 ```sh
 docker compose up -d --wait
@@ -376,6 +376,25 @@ cargo run --features gui  # 带窗口运行（Linux 需要 libfontconfig1-dev）
 scripts/package.sh        # 在 macOS 上本地构建发布产物到 dist/
 ```
 
+### 构建 Windows 客户端
+
+在 Windows 上安装 Python 3、Git、Rust 和对应架构的 MSVC 构建工具，在仓库根目录按需执行以下命令。
+
+```sh
+# x64 和 x86 使用 Windows 7 目标，从源码构建 Rust 标准库
+rustup toolchain install 1.99.0 --profile minimal --component rust-src
+python scripts/build-windows.py --arch x64
+python scripts/build-windows.py --arch x86
+
+# ARM64 使用常规 Windows 目标
+rustup target add aarch64-pc-windows-msvc
+python scripts/build-windows.py --arch arm64
+```
+
+产物默认在 `target/<目标三元组>/release/varco.exe`。x64 和 x86 构建会补充 WebPKI 公共根证书，并为旧版 Windows 处理套接字创建和 QUIC 的 ECN 选项。直接运行 `cargo build --features gui` 不包含这些兼容处理。
+
+在 macOS 上安装 cargo-xwin 和 Homebrew LLVM 后，运行 `scripts/package.sh windows`。脚本会为上述命令添加 `--xwin`，将三种架构的程序写入 `dist/`。
+
 ### 构建 Web 控制台
 
 在 `web/` 目录运行 `pnpm install --frozen-lockfile` 和 `pnpm build`。构建会先检查 TypeScript，再把管理后台和下载页的静态资源写入 `src/server/admin/ui/`。修改前端时一并提交生成的资源。Rust 会把这些文件嵌入服务端，部署时不需要 Node.js。
@@ -430,4 +449,4 @@ git tag v1.0.0 && git push origin v1.0.0
 - Noto Sans SC 子集：SIL OFL 1.1，见 `assets/fonts/OFL-LICENSE.txt`
 - 官网字体 Instrument Serif、JetBrains Mono：SIL OFL 1.1，见 `site/fonts/`
 - [russh](https://github.com/Eugeny/russh)、russh-sftp：Apache-2.0；[portable-pty](https://github.com/wezterm/wezterm)：MIT
-- [Wintun](https://www.wintun.net)：内嵌未修改的官方签名 DLL，许可证见 `vendor/wintun/LICENSE.txt`
+- [Wintun](https://www.wintun.net)：内嵌对应架构（x64、x86、ARM64）未修改的官方签名 DLL，许可证见 `vendor/wintun/LICENSE.txt`

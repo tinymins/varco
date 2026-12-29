@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Builds release artifacts into dist/. Needs: cargo-xwin, Homebrew llvm, Docker.
+# Needs: Python 3, Rust 1.99.0 with rust-src, cargo-xwin, Homebrew llvm, Docker.
 # Usage: scripts/package.sh [windows] [macos] [linux]   (default: all)
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -17,12 +17,10 @@ windows() {
   local llvm; llvm=$(brew --prefix llvm)/bin
   mkdir -p target/mt-shim
   ln -sf "$llvm/llvm-mt" target/mt-shim/mt.exe
-  for pair in "x86_64-pc-windows-msvc:x64" "aarch64-pc-windows-msvc:arm64"; do
+  for pair in "x86_64-win7-windows-msvc:x64" "i686-win7-windows-msvc:x86" "aarch64-pc-windows-msvc:arm64"; do
     local target=${pair%%:*} arch=${pair##*:}
-    # ring's arm64 assembly is built with plain clang, which needs xwin's clang flags.
-    local cross=clang-cl; [ "$arch" = arm64 ] && cross=clang
-    XWIN_CROSS_COMPILER=$cross PATH="$PWD/target/mt-shim:$llvm:$PATH" cargo xwin build --release --features gui --target "$target"
-    cp "target/$target/release/varco.exe" "dist/varco-$VERSION-windows-$arch.exe"
+    PATH="$PWD/target/mt-shim:$llvm:$PATH" python3 scripts/build-windows.py --arch "$arch" --xwin
+    cp "${CARGO_TARGET_DIR:-target}/$target/release/varco.exe" "dist/varco-$VERSION-windows-$arch.exe"
   done
 }
 

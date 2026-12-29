@@ -45,6 +45,8 @@ mod wintun {
     use sha2::{Digest, Sha256};
     use std::io;
 
+    #[cfg(target_arch = "x86")]
+    const DLL: &[u8] = include_bytes!("../../vendor/wintun/x86/wintun.dll");
     #[cfg(target_arch = "x86_64")]
     const DLL: &[u8] = include_bytes!("../../vendor/wintun/amd64/wintun.dll");
     #[cfg(target_arch = "aarch64")]
