@@ -7,6 +7,7 @@
     windows: {
       name: "Windows", row: "windows",
       x64: { file: "varco-windows-x64.exe", label: "x64" },
+      x86: { file: "varco-windows-x86.exe", label: "x86（32 位）" },
       arm64: { file: "varco-windows-arm64.exe", label: "ARM64" }
     },
     macos: {
@@ -37,6 +38,8 @@
     var text = (navigator.userAgent + " " + (navigator.platform || "")).toLowerCase();
     if (/aarch64|arm64/.test(text)) return "arm64";
     if (os === "macos") return "arm64";
+    // navigator.platform can be Win32 even on a 64-bit system.
+    if (os === "windows" && !/win64|wow64|x64|x86_64|amd64/.test(text)) return "x86";
     return "x64";
   }
 
@@ -56,9 +59,12 @@
     // Chromium hides the real architecture from the user agent but will tell if asked.
     var hints = navigator.userAgentData;
     if (hints && hints.getHighEntropyValues) {
-      hints.getHighEntropyValues(["architecture"]).then(function (values) {
+      hints.getHighEntropyValues(["architecture", "bitness", "wow64"]).then(function (values) {
         if (values.architecture === "arm") applyBuild(os, "arm64");
-        else if (values.architecture === "x86") applyBuild(os, "x64");
+        else if (values.architecture === "x86") {
+          if (os !== "windows" || values.bitness === "64" || values.wow64) applyBuild(os, "x64");
+          else if (values.bitness === "32") applyBuild(os, "x86");
+        }
       }).catch(function () {});
     }
   }
