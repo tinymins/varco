@@ -6,7 +6,7 @@ RUN mkdir -p /package /state/varco \
     && chmod 700 /state/varco \
     && tar -xzf /server.tar.gz -C /package --strip-components=1 \
     && test -x /package/varco \
-    && test "$(ls /package/clients | wc -l)" -eq 8
+    && test "$(ls /package/clients | wc -l)" -eq 9
 
 FROM alpine:3.23
 COPY --from=unpack /package/varco /usr/local/bin/varco
