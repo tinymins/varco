@@ -28,6 +28,7 @@
       <a href="#how">私有组网</a>
       <a href="#ssh">远程协助</a>
       <a href="#isolation">连接方式</a>
+      <a href="#console">管理台</a>
       <a href="#server">自托管</a>
       <a class="nav-cta" href="#download">下载</a>
     </nav>
@@ -37,32 +38,40 @@
 <main id="main" class="wrap">
   <section class="hero">
     <div>
-      <p class="eyebrow">开源 · 自托管</p>
+      <a class="release" href="https://github.com/tinymins/varco/releases/tag/v1.5.5">
+        <span class="mono">v1.5.5</span> 支持 Windows 7（32 位 / 64 位）↗
+      </a>
       <h1>私有组网，<br>远程协助<span>。</span></h1>
-      <p class="lede">用一段 Code 把自己的设备连到一起。<br>对方打开被控端，你用 SSH 远程排障。</p>
+      <p class="lede">用一段 Code 连起自己的设备，优先直连。<br>对方打开被控端，你用 SSH 远程排障。</p>
       <div class="actions">
         <a class="btn primary" data-direct-download href="#download">下载客户端</a>
-        <a class="btn" href="https://github.com/tinymins/varco">查看源码 ↗</a>
+        <a class="btn" data-intel-download hidden href="#download">下载 Intel 版</a>
+        <a class="btn" data-source href="https://github.com/tinymins/varco">查看源码 ↗</a>
       </div>
-      <p class="platforms mono">Windows · macOS · Linux</p>
+      <p class="platforms"><a href="#download">Windows · macOS · Linux</a> <span><a href="https://github.com/tinymins/varco">开源</a> · <a href="#server">可自托管</a></span></p>
     </div>
     <figure class="screens">
-      <img class="controller" src="screens/controller.png" width="972" height="1280" fetchpriority="high" alt="深色控制端已连接，在线成员中可见本机 MacBook Pro 和对方 Desktop">
-      <img class="assistant" src="screens/assistant.png" width="800" height="912" alt="浅色被控端已连接，显示电脑名称 Desktop 和本机 IP 10.77.1.2">
+      <svg viewBox="0 0 1000 840" aria-hidden="true">
+        <path d="M560 184H746Q790 184 790 228V362" fill="none" stroke="currentColor" stroke-width="3"/>
+        <circle cx="560" cy="184" r="8"/><circle cx="790" cy="362" r="8"/>
+        <text class="mono" x="680" y="148" font-size="32" text-anchor="middle">QUIC 直连</text>
+      </svg>
+      <img class="controller" src="screens/controller.png" width="972" height="1280" fetchpriority="high" alt="控制端的在线成员列表，MacBook Pro 与 Desktop 已直连">
+      <img class="assistant" src="screens/assistant.png" width="800" height="912" alt="被控端已连接，电脑名称 Desktop，虚拟 IP 为 10.77.1.2">
     </figure>
   </section>
 
   <section class="spread" id="how">
     <div>
       <p class="eyebrow mono">01 &nbsp; 私有组网</p>
-      <h2>用熟悉的工具，<br>连到另一台电脑。</h2>
+      <h2>换了网络，<br>还是用熟悉的工具。</h2>
       <dl>
-        <dt>分享一段 Code</dt>
-        <dd>在工作区生成 Code，设好有效期和使用次数。对方打开通用客户端，粘贴 Code，点「连接」。</dd>
-        <dt>按虚拟 IP 访问</dt>
-        <dd>从成员列表复制对方的地址，用远程桌面、SSH 或浏览器访问已开放的服务。普通入网不会自动开启 SSH。</dd>
-        <dt>按团队划分网络</dt>
-        <dd>一个工作区就是一张私有网络。普通成员之间可以互访，不同工作区互不可见。给不同客户提供服务时，可以分别建工作区。</dd>
+        <dt>用 Code 加入工作区</dt>
+        <dd>生成 Code 时设好有效期和使用次数。打开通用客户端，粘贴 Code，点「连接」。</dd>
+        <dt>用虚拟 IP 访问服务</dt>
+        <dd>从成员列表复制对方的虚拟 IP，就可以用远程桌面、SSH 或浏览器访问已开放的服务。普通入网不会自动开启 SSH。</dd>
+        <dt>按团队隔离</dt>
+        <dd>每个工作区都有独立的私有网络。普通成员之间可以互访，不同工作区互不可见。</dd>
       </dl>
     </div>
     <figure class="preview">
@@ -73,16 +82,19 @@
   <section class="spread" id="ssh">
     <div>
       <p class="eyebrow mono">02 &nbsp; 远程协助</p>
-      <h2>你用控制端，<br>对方打开被控端。</h2>
-      <dl>
-        <dt>只把被控端发给对方</dt>
-        <dd>在工作区的 Code 列表点「复制」，把被控端链接或程序发给对方。对方打开并授权后，默认使用仅 SSH 模式，无需创建虚拟网卡。</dd>
-        <dt>在浏览器授权自己的设备</dt>
-        <dd>下载并打开控制端，前往浏览器核对设备，输入窗口里的六位确认码。通过授权后，控制端才能拿到托管 SSH 私钥。</dd>
-        <dt>从在线成员复制 SSH 命令</dt>
-        <dd>首次连接时核对主机指纹。排障结束后，对方可以退出程序。管理员也能撤销设备授权、断开连接，或更换托管密钥。</dd>
-      </dl>
-      <p class="note">内置 SSH 可提供管理员或 root 权限，请只接受可信人员的协助。</p>
+      <h2>对方打开被控端，<br>你用 SSH 排障。</h2>
+      <ol class="steps">
+        <li><strong>控制端留给自己</strong>
+          <p>在工作区的 Code 列表点「复制」，下载控制端。打开后，在浏览器核对设备，输入窗口里的六位确认码。</p>
+        </li>
+        <li><strong>只分享被控端</strong>
+          <p>把被控端链接或程序发给对方。对方打开并授权后，默认只开启 SSH，无需安装 SSH 服务或创建虚拟网卡。</p>
+        </li>
+        <li><strong>复制命令，连接对方</strong>
+          <p>从在线成员列表复制 SSH 命令，在终端执行。首次连接时核对主机指纹。</p>
+        </li>
+      </ol>
+      <p class="note">SSH 可能授予管理员或 root 权限。协助结束后，请对方在 Windows 托盘或 macOS 菜单栏选择「退出」。Linux 直接关闭被控端窗口即可。</p>
     </div>
     <figure class="preview">
       <img src="screens/authorization.png" width="800" height="912" loading="lazy" alt="控制端设备授权窗口，显示确认码、工作区、电脑名称和设备 ID，图中为示例数据">
@@ -92,15 +104,16 @@
   <section class="spread" id="isolation">
     <div>
       <p class="eyebrow mono">03 &nbsp; 连接方式</p>
-      <h2>优先直连，<br>连不上就走中继。</h2>
+      <h2>直连和中继切换，<br>虚拟 IP 不变。</h2>
       <dl>
-        <dt>先连通，再探测</dt>
-        <dd>客户端通过 TCP 或 WSS 接入服务端。远程协助双方上线后自动探测直连，普通成员则在首次访问对方虚拟 IP 时开始探测。</dd>
-        <dt id="stability">切换线路，虚拟 IP 不变</dt>
-        <dd>双方通过认证后，数据优先走加密的 QUIC 直连。探测期间、UDP 受限或直连中断时，数据走中继。成员列表会显示当前线路。</dd>
-        <dt id="limits">连接与隐私</dt>
-        <dd>直连双方能看到参与配对的网络地址。中继流量的 TLS 在服务端终止，敏感内容请用 SSH 等方式加密。</dd>
+        <dt>先通过中继连接，再探测直连</dt>
+        <dd>远程协助双方上线后自动探测，普通组网在首次访问对方时探测。两端优先尝试内网，再尝试 IPv6 和公网 IPv4。</dd>
+        <dt>跨网段也能尝试直连</dt>
+        <dd>只要私网路由可达，例如用 WireGuard 连通两个网段，协助双方即使公网出口不同也能尝试内网直连。普通成员需要共用公网出口才能交换内网地址。</dd>
+        <dt id="stability">在成员列表查看当前线路</dt>
+        <dd>双方认证通过后，数据优先走加密的 QUIC 直连。探测期间、UDP 受限或直连中断时，数据自动走 TCP 或 WSS 中继。</dd>
       </dl>
+      <p class="note" id="limits">对端能看到参与配对的网络地址。中继流量的 TLS 在服务端终止，敏感内容请另用 SSH 等方式加密。</p>
     </div>
     <svg class="routes" viewBox="0 0 520 354" role="img" aria-labelledby="route-title route-desc" text-anchor="middle">
       <title id="route-title">两台设备之间的两种线路</title>
@@ -121,35 +134,61 @@
     </svg>
   </section>
 
+  <section id="console">
+    <p class="eyebrow mono">04 &nbsp; 管理台</p>
+    <div class="console-heading">
+      <h2>谁在线，谁有权限。</h2>
+      <p>在工作区分发 Code、查看在线成员和连接历史。撤销设备授权后，相关连接会断开，授权操作可在「审计」中查看。</p>
+    </div>
+    <div class="console-tools">
+      <div class="tabs" role="tablist" aria-label="管理台预览" hidden>
+        <button type="button" role="tab" id="members-tab" aria-controls="members" aria-selected="true">在线成员</button>
+        <button type="button" role="tab" id="devices-tab" aria-controls="devices" aria-selected="false" tabindex="-1">设备授权</button>
+      </div>
+      <span>示例数据 · 点击查看原图 ↗</span>
+    </div>
+    <figure role="tabpanel" id="members" aria-labelledby="members-tab">
+      <a href="screens/console.png" target="_blank" rel="noopener">
+        <img src="screens/console.png" width="1360" height="762" loading="lazy" alt="管理台的在线成员列表，点击在新窗口查看原图">
+      </a>
+    </figure>
+    <figure role="tabpanel" id="devices" aria-labelledby="devices-tab">
+      <a href="screens/devices.png" target="_blank" rel="noopener">
+        <img src="screens/devices.png" width="1360" height="762" loading="lazy" alt="管理台的设备授权列表，点击在新窗口查看原图">
+      </a>
+    </figure>
+  </section>
+
   <section class="spread" id="server">
     <div>
-      <p class="eyebrow mono">04 &nbsp; 自托管</p>
-      <h2>用自己的服务器。</h2>
-      <p>将 <a href="https://github.com/tinymins/varco/blob/main/compose.yaml">compose.yaml</a> 放到 Linux 服务器的独立目录，在这个目录里启动服务。镜像包含管理后台和各平台客户端。</p>
-      <p>先在本机登录后台，修改初始密码、设置对外地址和中继监听地址，再创建工作区。对外开放后台和控制端授权时，请配置 HTTPS。</p>
-      <p>各团队可以分别管理成员、分发 Code、审批设备和查看审计记录。</p>
+      <p class="eyebrow mono">05 &nbsp; 自托管</p>
+      <h2>在自己的服务器上<br>运行 varco。</h2>
+      <p>把 <a href="https://github.com/tinymins/varco/blob/main/compose.yaml">compose.yaml</a> 放到 Linux 服务器的独立目录，进入该目录启动服务。镜像支持 amd64 和 arm64，包含管理台和各平台客户端。</p>
+      <p>管理台默认只允许本机访问。首次登录先改密码，再设置对外地址和中继监听地址，创建工作区。对外提供管理台或控制端授权时，请配置 HTTPS。</p>
       <div class="links">
         <a href="https://github.com/tinymins/varco#服务端">安装与初始化 ↗</a>
         <a href="https://hub.docker.com/r/vmins/varco">Docker Hub ↗</a>
       </div>
     </div>
-    <pre class="mono" tabindex="0" aria-label="Docker Compose 启动命令"><span># 启动 varco</span>
+    <pre class="mono" tabindex="0" aria-label="Docker Compose 启动和检查命令"><span># 在 compose.yaml 同目录启动</span>
 docker compose up -d --wait
 
-<span># 检查服务状态</span>
-curl -fsS 127.0.0.1:8444/healthz
+<span># 在本机打开管理台</span>
+http://127.0.0.1:8444
 
-<span># 管理后台（默认仅限本机）</span>
-http://127.0.0.1:8444</pre>
+<span># 中继监听 0.0.0.0:8443</span>
+<span># 放行 TCP 8443 后检查状态</span>
+curl -fsS 127.0.0.1:8444/healthz
+<span># 初始化后 relay_listening 为 true</span></pre>
   </section>
 
   <section id="download">
-    <p class="eyebrow mono">05 &nbsp; 下载</p>
+    <p class="eyebrow mono">06 &nbsp; 下载</p>
     <h2>选择你的平台。</h2>
-    <p>已有 Code？下载下方通用客户端。需要专用程序时，在工作区分发窗口下载控制端、分享被控端，或在「高级选项」里获取普通入网包。</p>
+    <p>已有 Code？下载下方通用客户端。远程协助请在工作区分发窗口下载控制端、分享被控端。</p>
   <div class="dl-table" id="dl-table">
     <div class="dl-row" data-os="windows"><strong>Windows</strong><span class="dl-links"><a href="https://github.com/tinymins/varco/releases/latest/download/varco-windows-x64.exe">x64</a><a href="https://github.com/tinymins/varco/releases/latest/download/varco-windows-x86.exe">x86（32 位）</a><a href="https://github.com/tinymins/varco/releases/latest/download/varco-windows-arm64.exe">ARM64</a></span><em>x64 和 x86 支持 Windows 7 及以上版本</em></div>
-    <div class="dl-row" data-os="macos"><strong>macOS</strong><span class="dl-links"><a href="https://github.com/tinymins/varco/releases/latest/download/varco-macos-arm64.zip">Apple 芯片</a><a href="https://github.com/tinymins/varco/releases/latest/download/varco-macos-x64.zip">Intel</a></span><em>解压后打开，输入系统密码</em></div>
+    <div class="dl-row" data-os="macos"><strong>macOS</strong><span class="dl-links"><a href="https://github.com/tinymins/varco/releases/latest/download/varco-macos-arm64.zip">Apple 芯片</a><a href="https://github.com/tinymins/varco/releases/latest/download/varco-macos-x64.zip">Intel</a></span><em>在「关于本机」中查看芯片或处理器</em></div>
     <div class="dl-row" data-os="linux"><strong>Linux 桌面</strong><span class="dl-links"><a href="https://github.com/tinymins/varco/releases/latest/download/varco-linux-gui-x64">x64</a><a href="https://github.com/tinymins/varco/releases/latest/download/varco-linux-gui-arm64">ARM64</a></span><em>需要 glibc 2.36 以上和 fontconfig</em></div>
     <div class="dl-row" data-os="server"><strong>Linux 服务器</strong><span class="dl-links"><a href="https://github.com/tinymins/varco/releases/latest/download/varco-linux-x64">x64</a><a href="https://github.com/tinymins/varco/releases/latest/download/varco-linux-arm64">ARM64</a></span><em>服务端和无界面客户端，静态链接</em></div>
     <div class="dl-row" data-os="server-package"><strong>服务端包</strong><span class="dl-links"><a href="https://github.com/tinymins/varco/releases/latest/download/varco-server-linux-x64.tar.gz">x64</a><a href="https://github.com/tinymins/varco/releases/latest/download/varco-server-linux-arm64.tar.gz">ARM64</a></span><em>服务端加全部客户端，可从后台下载客户端</em></div>

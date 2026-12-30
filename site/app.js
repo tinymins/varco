@@ -33,11 +33,9 @@
     return null;
   }
 
-  // Browsers on Macs always claim Intel, and most Macs in use are not.
   function guessArch(os) {
     var text = (navigator.userAgent + " " + (navigator.platform || "")).toLowerCase();
     if (/aarch64|arm64/.test(text)) return "arm64";
-    if (os === "macos") return "arm64";
     // navigator.platform can be Win32 even on a 64-bit system.
     if (os === "windows" && !/win64|wow64|x64|x86_64|amd64/.test(text)) return "x86";
     return "x64";
@@ -51,10 +49,50 @@
     link.textContent = "下载 " + build.name + " 版（" + target.label + "）";
   }
 
+  var tabs = document.querySelector(".tabs");
+  var buttons = tabs.querySelectorAll("button");
+  function selectTab(selected) {
+    for (var i = 0; i < buttons.length; i++) {
+      var button = buttons[i];
+      var active = button === selected;
+      button.setAttribute("aria-selected", String(active));
+      button.tabIndex = active ? 0 : -1;
+      document.getElementById(button.getAttribute("aria-controls")).hidden = !active;
+    }
+  }
+
+  tabs.hidden = false;
+  selectTab(buttons[0]);
+  tabs.addEventListener("click", function (event) {
+    if (event.target.tagName === "BUTTON") selectTab(event.target);
+  });
+  tabs.addEventListener("keydown", function (event) {
+    var index = Array.prototype.indexOf.call(buttons, event.target);
+    if (event.key === "ArrowLeft") index = (index + buttons.length - 1) % buttons.length;
+    else if (event.key === "ArrowRight") index = (index + 1) % buttons.length;
+    else if (event.key === "Home") index = 0;
+    else if (event.key === "End") index = buttons.length - 1;
+    else return;
+    event.preventDefault();
+    selectTab(buttons[index]);
+    buttons[index].focus();
+  });
+
   var os = detectOs();
   if (os) {
     var row = document.querySelector('.dl-row[data-os="' + BUILDS[os].row + '"]');
     if (row) row.classList.add("current");
+    // Both generations of Mac can report Intel. Leave the choice to the user.
+    if (os === "macos") {
+      var apple = document.querySelector("[data-direct-download]");
+      var intel = document.querySelector("[data-intel-download]");
+      apple.textContent = "下载 Apple 芯片版";
+      apple.href = RELEASES + BUILDS.macos.arm64.file;
+      intel.href = RELEASES + BUILDS.macos.x64.file;
+      intel.hidden = false;
+      document.querySelector("[data-source]").hidden = true;
+      return;
+    }
     applyBuild(os, guessArch(os));
     // Chromium hides the real architecture from the user agent but will tell if asked.
     var hints = navigator.userAgentData;
