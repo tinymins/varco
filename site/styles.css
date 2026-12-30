@@ -64,6 +64,7 @@ h1 span { color: var(--signal); }
 
 .screens { position: relative; aspect-ratio: 1.08; }
 .screens svg { position: absolute; inset: 0; width: 100%; color: var(--signal); fill: currentColor; z-index: 1; pointer-events: none; }
+.quic-pulse { filter: drop-shadow(0 0 6px currentColor); }
 figure img {
   border-radius: clamp(8px, 1.1vw, 15px);
   box-shadow: 0 0 0 1px rgb(135 130 118 / 20%), 0 6px 16px -6px var(--shadow), 0 32px 60px -18px var(--shadow);
@@ -171,4 +172,5 @@ footer .mark { font-size: 32px; }
 }
 @media (prefers-reduced-motion: reduce) {
   html { scroll-behavior: auto; }
+  .quic-pulse { display: none; }
 }

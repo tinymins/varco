@@ -52,9 +52,16 @@
     </div>
     <figure class="screens">
       <svg viewBox="0 0 1000 926" aria-hidden="true">
-        <path d="M630 158C763 158 858 239 858 367.4" fill="none" stroke="currentColor" stroke-width="1.4" vector-effect="non-scaling-stroke"/>
+        <path id="quic-path" d="M630 158C763 158 858 239 858 367.4" fill="none" stroke="currentColor" stroke-width="1.4" vector-effect="non-scaling-stroke"/>
         <g stroke="currentColor" stroke-opacity=".18" stroke-width="12" paint-order="stroke">
           <circle cx="630" cy="158" r="7"/><circle cx="858" cy="367.4" r="7"/>
+        </g>
+        <g class="quic-pulse" opacity="0">
+          <circle r="8"/><circle r="3.5" fill="#fff5dc"/>
+          <animateMotion dur="4s" repeatCount="indefinite" calcMode="linear" keyPoints="0;1;1;0;0" keyTimes="0;.4;.5;.9;1">
+            <mpath href="#quic-path"/>
+          </animateMotion>
+          <animate attributeName="opacity" dur="4s" repeatCount="indefinite" values="0;1;1;0;0;1;1;0;0" keyTimes="0;.05;.4;.45;.5;.55;.9;.95;1"/>
         </g>
         <text class="mono" x="796" y="118" font-size="25" text-anchor="middle">QUIC 直连</text>
       </svg>
