@@ -604,6 +604,9 @@ fn install_appearance(app: &App) {
 fn install_window_controls(app: &App) {
     use slint::winit_030::WinitWindowAccessor;
 
+    #[cfg(windows)]
+    caption::install(app.window());
+
     let weak = app.as_weak();
     app.on_drag_window(move || {
         if let Some(app) = weak.upgrade() {
@@ -1125,6 +1128,96 @@ fn begin_ticket_session(
         send(TicketEvent::Finished(outcome));
     });
     *events.task.borrow_mut() = Some(task.abort_handle());
+}
+
+/// Winit extends the client area over the native title bar but keeps WS_CAPTION.
+/// Windows 7 can then paint its caption buttons over the ones drawn by Slint.
+#[cfg(windows)]
+mod caption {
+    use slint::winit_030::winit::{
+        event::WindowEvent,
+        raw_window_handle::{HasWindowHandle, RawWindowHandle},
+    };
+    use slint::winit_030::{EventResult, WinitWindowAccessor};
+    use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+    use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetWindowLongW, SetWindowLongW, SetWindowPos, GWL_STYLE, STYLESTRUCT, SWP_FRAMECHANGED,
+        SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, WM_NCACTIVATE, WM_NCDESTROY,
+        WM_NCPAINT, WM_STYLECHANGING, WS_CAPTION,
+    };
+
+    unsafe extern "system" fn filter_style(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+        id: usize,
+        _: usize,
+    ) -> LRESULT {
+        match msg {
+            // Slint paints the whole frame. Keep winit's activation handling, but
+            // tell DefWindowProc not to draw an active or inactive caption.
+            WM_NCACTIVATE => return unsafe { DefSubclassProc(hwnd, msg, wparam, -1) },
+            WM_NCPAINT => return 0,
+            // Winit rewrites the style when restoring or showing the window again.
+            WM_STYLECHANGING if wparam as i32 == GWL_STYLE => {
+                // SAFETY: Windows supplies a writable STYLESTRUCT for this message.
+                unsafe { (*(lparam as *mut STYLESTRUCT)).styleNew &= !WS_CAPTION };
+            }
+            WM_NCDESTROY => {
+                // SAFETY: This is the final message for this subclassed HWND.
+                unsafe { RemoveWindowSubclass(hwnd, Some(filter_style), id) };
+            }
+            _ => {}
+        }
+        // SAFETY: Continue the existing Slint and winit message chain.
+        unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) }
+    }
+
+    fn remove_caption(w: &slint::winit_030::winit::window::Window) {
+        let Ok(handle) = w.window_handle() else {
+            return;
+        };
+        let RawWindowHandle::Win32(handle) = handle.as_raw() else {
+            return;
+        };
+        let hwnd = handle.hwnd.get() as HWND;
+        // SAFETY: The event runs on the owning thread with a live window handle.
+        unsafe {
+            let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
+            if style & WS_CAPTION == 0 {
+                return;
+            }
+            if SetWindowSubclass(hwnd, Some(filter_style), 0, 0) == 0 {
+                tracing::warn!("could not subclass the main window");
+                return;
+            }
+            SetWindowLongW(hwnd, GWL_STYLE, (style & !WS_CAPTION) as i32);
+            SetWindowPos(
+                hwnd,
+                std::ptr::null_mut(),
+                0,
+                0,
+                0,
+                0,
+                SWP_FRAMECHANGED | SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER,
+            );
+        }
+    }
+
+    pub fn install(window: &slint::Window) {
+        // Slint can defer HWND creation until the event loop or recreate it after hiding.
+        window.on_winit_window_event(|window, event| {
+            if matches!(
+                event,
+                WindowEvent::Focused(true) | WindowEvent::RedrawRequested
+            ) {
+                window.with_winit_window(remove_caption);
+            }
+            EventResult::Propagate
+        });
+    }
 }
 
 /// Windows can discard what a window showed, for example around a locked session,

@@ -1,6 +1,6 @@
 [package]
 name = "varco"
-version = "1.5.5"
+version = "1.5.6"
 edition = "2021"
 publish = false
 license = "MIT"
@@ -65,7 +65,7 @@ tokio-util = { version = "0.7.20", features = ["io"] }
 libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_Registry", "Win32_UI_WindowsAndMessaging"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_Registry", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
 
 # Supplement the system trust store on Windows 7 installations missing newer roots.
 [target.'cfg(target_vendor = "win7")'.dependencies]
